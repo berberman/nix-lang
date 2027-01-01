@@ -1,12 +1,4 @@
-packages: . ./nix-lang-qq
+packages: .
 
 package nix-lang
-  ghc-options: -Wall
-               -Wincomplete-uni-patterns
-               -Wincomplete-record-updates
-               -Wunused-packages
---  documentation: True
---  haddock-html: True
---  haddock-hoogle: True
---  haddock-internal: True
   test-show-details: streaming

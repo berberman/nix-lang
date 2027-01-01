@@ -1,2 +1,0 @@
-# bar and baz
-[ bar ]

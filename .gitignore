@@ -25,3 +25,4 @@ cabal.project.local~
 build
 test.nix
 result
+.DS_Store

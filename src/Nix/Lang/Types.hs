@@ -1,34 +1,156 @@
-{-# LANGUAGE DeriveDataTypeable #-}
-{-# LANGUAGE DeriveTraversable #-}
-{-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE UndecidableInstances #-}
 
--- | Core Trees-that-Grow Nix AST definitions.
+-- | The Nix syntax tree.
 --
--- This is the shared TTG definition that both syntax passes instantiate:
--- parser-produced trees with annotations, and fresh trees built for formatting.
-module Nix.Lang.Types where
+-- The tree is shared by two passes, in the spirit of
+-- <https://gitlab.haskell.org/ghc/ghc/-/wikis/implementing-trees-that-grow Trees that Grow>:
+--
+-- * 'Nix.Lang.Types.Ps.Ps', produced by the parser, where every node carries
+--   the tokens needed to print it back exactly ("Nix.Lang.Annotation").
+-- * 'Nix.Lang.Types.Syn.Syn', for trees built by hand, where nodes carry
+--   nothing.
+--
+-- Every constructor's first field is an annotation of type @'XAnn' p a@, where
+-- @a@ is the parsed-pass annotation for that node (for instance t'AnnSet' for
+-- sets). A pass chooses what to store by giving an instance of 'XAnn'.
+module Nix.Lang.Types
+  ( -- * Passes
+    XAnn,
+    ForallAnn,
+    Reannotate,
+    reannotate,
+    reannotateBinding,
+
+    -- * Expressions
+    NixExpr (..),
+    NixLiteral (..),
+    BinaryOp (..),
+    NixSetIsRecursive (..),
+
+    -- * Strings and paths
+    NixStringKind (..),
+    NixStringPart (..),
+
+    -- * Attributes and bindings
+    NixAttrKey (..),
+    NixAttrPath (..),
+    NixBinding (..),
+
+    -- * Function arguments
+    NixFuncPat (..),
+    NixFormal (..),
+    NixSetPatAs (..),
+    NixSetPatAsLocation (..),
+    NixSetPatHasEllipsis (..),
+
+    -- * Subexpressions
+    HasChildren (..),
+  )
+where
 
 import Data.Data (Data)
-import Data.Proxy (Proxy)
+import Data.Kind (Constraint, Type)
+import Data.List.NonEmpty (NonEmpty)
+import Data.Proxy (Proxy (..))
 import Data.Text (Text)
+import Lens.Micro (Traversal')
+import Nix.Lang.Annotation
 
 --------------------------------------------------------------------------------
-data NoExtF = NoExtF
-  deriving (Eq, Show, Data)
 
-data NoExtC
-  deriving (Data)
+-- | The annotation stored by pass @p@ in nodes whose parsed annotation type is
+-- @a@.
+type family XAnn p a
 
-instance Show NoExtC where
-  show _ = undefined
-
-type family XRec p a
-
-class UnXRec p where
-  unXRec :: Proxy p -> XRec p a -> a
+-- | @c@ holds for every annotation of pass @p@.
+type ForallAnn (c :: Type -> Constraint) p =
+  ( c (XAnn p AnnVar),
+    c (XAnn p AnnLit),
+    c (XAnn p AnnPar),
+    c (XAnn p AnnString),
+    c (XAnn p AnnStringLiteral),
+    c (XAnn p AnnInterpol),
+    c (XAnn p AnnPath),
+    c (XAnn p AnnEnvPath),
+    c (XAnn p AnnLam),
+    c (XAnn p AnnApp),
+    c (XAnn p AnnBinApp),
+    c (XAnn p AnnUnary),
+    c (XAnn p AnnList),
+    c (XAnn p AnnSet),
+    c (XAnn p AnnLet),
+    c (XAnn p AnnHasAttr),
+    c (XAnn p AnnSelect),
+    c (XAnn p AnnIf),
+    c (XAnn p AnnWith),
+    c (XAnn p AnnAssert),
+    c (XAnn p AnnStaticKey),
+    c (XAnn p AnnAttrPath),
+    c (XAnn p AnnBinding),
+    c (XAnn p AnnInherit),
+    c (XAnn p AnnVarPat),
+    c (XAnn p AnnSetPat),
+    c (XAnn p AnnSetPatAs),
+    c (XAnn p AnnFormal)
+  )
 
 --------------------------------------------------------------------------------
+
+-- | A Nix expression, in pass @p@.
+data NixExpr p
+  = -- | @x@
+    NixVar (XAnn p AnnVar) Text
+  | -- | @1@, @2.5@, @true@, @null@, @https://nixos.org@
+    NixLit (XAnn p AnnLit) NixLiteral
+  | -- | @(e)@
+    NixPar (XAnn p AnnPar) (NixExpr p)
+  | -- | @"a ${b} c"@ or @''a ${b} c''@
+    NixString (XAnn p AnnString) NixStringKind [NixStringPart p]
+  | -- | @./a/b@, @~/a@, @/a/${b}/c@
+    --
+    -- The parts of a path are its literal text and its interpolations; a path
+    -- without interpolation is a single literal part.
+    NixPath (XAnn p AnnPath) [NixStringPart p]
+  | -- | @<nixpkgs/lib>@, holding the text between the angle brackets.
+    NixEnvPath (XAnn p AnnEnvPath) Text
+  | -- | @pat: e@
+    NixLam (XAnn p AnnLam) (NixFuncPat p) (NixExpr p)
+  | -- | @f x@
+    NixApp (XAnn p AnnApp) (NixExpr p) (NixExpr p)
+  | -- | @a + b@, @a // b@, ...
+    NixBinApp (XAnn p AnnBinApp) BinaryOp (NixExpr p) (NixExpr p)
+  | -- | @!e@
+    NixNotApp (XAnn p AnnUnary) (NixExpr p)
+  | -- | @-e@
+    NixNegApp (XAnn p AnnUnary) (NixExpr p)
+  | -- | @[ a b c ]@
+    NixList (XAnn p AnnList) [NixExpr p]
+  | -- | @{ a = 1; }@ or @rec { a = 1; }@
+    NixSet (XAnn p AnnSet) NixSetIsRecursive [NixBinding p]
+  | -- | @let a = 1; in e@
+    NixLet (XAnn p AnnLet) [NixBinding p] (NixExpr p)
+  | -- | @e ? a.b@
+    NixHasAttr (XAnn p AnnHasAttr) (NixExpr p) (NixAttrPath p)
+  | -- | @e.a.b@ or @e.a.b or d@
+    NixSelect (XAnn p AnnSelect) (NixExpr p) (NixAttrPath p) (Maybe (NixExpr p))
+  | -- | @if c then a else b@
+    NixIf (XAnn p AnnIf) (NixExpr p) (NixExpr p) (NixExpr p)
+  | -- | @with e; body@
+    NixWith (XAnn p AnnWith) (NixExpr p) (NixExpr p)
+  | -- | @assert e; body@
+    NixAssert (XAnn p AnnAssert) (NixExpr p) (NixExpr p)
+
+-- | A literal.
+data NixLiteral
+  = NixInteger Integer
+  | NixFloat Double
+  | NixBoolean Bool
+  | NixNull
+  | -- | An unquoted URI, such as @https://nixos.org@.
+    NixUri Text
+  deriving (Show, Eq, Data)
+
+-- | A binary operator.
 data BinaryOp
   = -- | @++@
     OpConcat
@@ -60,542 +182,274 @@ data BinaryOp
     OpOr
   | -- | @->@
     OpImpl
-  deriving (Show, Eq, Enum, Data)
-
---------------------------------------------------------------------------------
-data NixLit p
-  = -- | @https://nixos.org/@
-    NixUri (XNixUri p) Text
-  | -- | @233@
-    NixInteger (XNixInteger p) Integer
-  | -- | @233.3@
-    -- Note: Currently scientific and number started with decimal dot are not supported
-    NixFloat (XNixFloat p) Float
-  | -- | @true@ or @false@
-    NixBoolean (XNixBoolean p) Bool
-  | -- |  @null@
-    NixNull (XNixNull p)
-  | XNixLit !(XXNixLit p)
-
-instance Eq (NixLit p) where
-  (NixUri _ x) == (NixUri _ y) = x == y
-  (NixInteger _ x) == (NixInteger _ y) = x == y
-  (NixFloat _ x) == (NixFloat _ y) = x == y
-  (NixBoolean _ x) == (NixBoolean _ y) = x == y
-  (NixNull _) == (NixNull _) = True
-  _ == _ = False
-
-deriving instance
-  ( Data p,
-    Data (XNixUri p),
-    Data (XNixInteger p),
-    Data (XNixFloat p),
-    Data (XNixNull p),
-    Data (XNixBoolean p),
-    Data (XXNixLit p)
-  ) =>
-  Data (NixLit p)
-
-deriving instance
-  ( Show (XNixUri p),
-    Show (XNixInteger p),
-    Show (XNixFloat p),
-    Show (XNixNull p),
-    Show (XNixBoolean p),
-    Show (XXNixLit p)
-  ) =>
-  Show (NixLit p)
-
-type LNixLit p = XRec p (NixLit p)
-
-type family XNixUri p
-
-type family XNixInteger p
-
-type family XNixFloat p
-
-type family XNixBoolean p
-
-type family XNixNull p
-
-type family XXNixLit p
-
---------------------------------------------------------------------------------
-
-data NixStringPart p
-  = -- | @x@
-    -- As there is no annotation attached to this node, the location of 'Text'
-    -- should be the same as the parent node; thus 'Text' doesn't need to have location
-    -- information
-    NixStringLiteral (XNixStringLiteral p) Text
-  | -- | @${e}@, where e is a string
-    NixStringInterpol (XNixStringInterpol p) (LNixExpr p)
-  | XNixStringPart !(XXNixStringPart p)
-
-deriving instance
-  ( Data p,
-    Data (XNixStringLiteral p),
-    Data (XNixStringInterpol p),
-    Data (XXNixStringPart p),
-    Data (LNixExpr p)
-  ) =>
-  Data (NixStringPart p)
-
-deriving instance
-  ( Show (XNixStringLiteral p),
-    Show (XNixStringInterpol p),
-    Show (XXNixStringPart p),
-    Show (LNixExpr p)
-  ) =>
-  Show (NixStringPart p)
-
-type LNixStringPart p = XRec p (NixStringPart p)
-
-type family XNixStringLiteral p
-
-type family XNixStringInterpol p
-
-type family XXNixStringPart p
-
---------------------------------------------------------------------------------
-
-data NixString p
-  = -- | @"x${e}x"@
-    NixDoubleQuotesString (XNixDoubleQuotesString p) [LNixStringPart p]
-  | -- | @
-    -- '' A
-    --    B ${c}
-    --    d
-    -- ''
-    -- @
-    -- In order to keep original source location correct, the parser won't strip
-    -- common minimum indentation and do further processing.
-    NixDoubleSingleQuotesString (XNixDoubleSingleQuotesString p) [LNixStringPart p]
-  | XNixString !(XXNixString p)
-
-deriving instance
-  ( Data p,
-    Data (XNixDoubleQuotesString p),
-    Data (XNixDoubleSingleQuotesString p),
-    Data (XXNixString p),
-    Data (LNixStringPart p)
-  ) =>
-  Data (NixString p)
-
-deriving instance
-  ( Show (XNixDoubleQuotesString p),
-    Show (XNixDoubleSingleQuotesString p),
-    Show (XXNixString p),
-    Show (LNixStringPart p)
-  ) =>
-  Show (NixString p)
-
-type LNixString p = XRec p (NixString p)
-
-type family XNixDoubleQuotesString p
-
-type family XNixDoubleSingleQuotesString p
-
-type family XXNixString p
-
---------------------------------------------------------------------------------
-data NixPath p
-  = -- | @./a/b/c@, @/a/b/c@, @~/a/b/c@
-    --
-    -- No consecutive slashes are allowed.
-    NixLiteralPath (XNixLiteralPath p) Text
-  | -- | @./${e}/b/c@, @./${a}-${b}/c/d${e}@
-    --
-    -- Since nix 2.13, slashes are no longer required between parts, but the behavior seems to be a bit strange:
-    -- no more than two consecutive slashes can appear before the interpolation,
-    -- while arbitrary number of slashes can appear after the interpolation.
-    -- The parser won't enforce this.
-    NixInterpolPath (XNixInterpolPath p) [LNixStringPart p]
-  | XNixPath !(XXNixPath p)
-
-deriving instance
-  ( Data p,
-    Data (XNixLiteralPath p),
-    Data (XNixInterpolPath p),
-    Data (LNixStringPart p),
-    Data (XXNixPath p)
-  ) =>
-  Data (NixPath p)
-
-deriving instance
-  ( Show (XNixLiteralPath p),
-    Show (XNixInterpolPath p),
-    Show (LNixStringPart p),
-    Show (XXNixPath p)
-  ) =>
-  Show (NixPath p)
-
-type LNixPath p = XRec p (NixPath p)
-
-type family XNixLiteralPath p
-
-type family XNixInterpolPath p
-
-type family XXNixPath p
-
---------------------------------------------------------------------------------
-data NixAttrKey p
-  = -- | @{ x = 123; }.x@
-    NixStaticAttrKey (XNixStaticAttrKey p) (LNixAttrName p)
-  | -- | @{ x = 123; }."x"@, @{ x = 123; }."${"x"}"@
-    -- Only double quoted strings are allowed
-    NixDynamicStringAttrKey (XNixDynamicStringAttrKey p) [LNixStringPart p]
-  | -- | @{ x = 123; }.${"x"}@
-    NixDynamicInterpolAttrKey (XNixDynamicInterpolAttrKey p) (LNixExpr p)
-  | XNixNixAttrKey !(XXNixAttrKey p)
-
-deriving instance
-  ( Data p,
-    Data (XNixStaticAttrKey p),
-    Data (XNixDynamicStringAttrKey p),
-    Data (XNixDynamicInterpolAttrKey p),
-    Data (LNixStringPart p),
-    Data (XXNixAttrKey p),
-    Data (LNixAttrName p),
-    Data (LNixExpr p)
-  ) =>
-  Data (NixAttrKey p)
-
-deriving instance
-  ( Show (XNixStaticAttrKey p),
-    Show (XNixDynamicStringAttrKey p),
-    Show (XNixDynamicInterpolAttrKey p),
-    Show (LNixStringPart p),
-    Show (XXNixAttrKey p),
-    Show (LNixAttrName p),
-    Show (LNixExpr p)
-  ) =>
-  Show (NixAttrKey p)
-
-type LNixAttrKey p = XRec p (NixAttrKey p)
-
-type family XNixStaticAttrKey p
-
-type family XNixDynamicStringAttrKey p
-
-type family XNixDynamicInterpolAttrKey p
-
-type family XXNixAttrKey p
-
---------------------------------------------------------------------------------
-
--- | @a.b.${c}."d"."${"e"}"@
-data NixAttrPath p = NixAttrPath (XNixAttrPath p) [LNixAttrKey p]
-
-deriving instance (Data p, Data (XNixAttrPath p), Data (LNixAttrKey p)) => Data (NixAttrPath p)
-
-deriving instance (Show (XNixAttrPath p), Show (LNixAttrKey p)) => Show (NixAttrPath p)
-
-type LNixAttrPath p = XRec p (NixAttrPath p)
-
-type family XNixAttrPath p
-
---------------------------------------------------------------------------------
-
-data NixBinding p
-  = -- | @x = e;@
-    NixNormalBinding (XNixNormalBinding p) (LNixAttrPath p) (LNixExpr p)
-  | -- | @inherit a@, @inherit (a) b c@, @inherit (a) "b" ${"c"}@
-    -- Note: Dynamic keys like @${"a" + "b"}@ are allowed since nix 2.13
-    NixInheritBinding (XNixInheritBinding p) (Maybe (LNixExpr p)) [LNixAttrKey p]
-  | XNixBinding !(XXNixBinding p)
-
-deriving instance
-  ( Data p,
-    Data (XNixNormalBinding p),
-    Data (LNixAttrPath p),
-    Data (LNixExpr p),
-    Data (XNixInheritBinding p),
-    Data (XXNixBinding p),
-    Data (LNixAttrKey p)
-  ) =>
-  Data (NixBinding p)
-
-deriving instance
-  ( Show (XNixNormalBinding p),
-    Show (LNixAttrPath p),
-    Show (LNixExpr p),
-    Show (XNixInheritBinding p),
-    Show (XXNixBinding p),
-    Show (LNixAttrKey p)
-  ) =>
-  Show (NixBinding p)
-
-type LNixBinding p = XRec p (NixBinding p)
-
-type NixBindings p = [LNixBinding p]
-
-type LNixBindings p = XRec p (NixBindings p)
-
-type family XNixNormalBinding p
-
-type family XNixInheritBinding p
-
-type family XXNixBinding p
-
---------------------------------------------------------------------------------
-data NixSetPatAsLocation
-  = -- | @x@{...}@
-    NixSetPatAsLeading
-  | -- | @{...}@x@
-    NixSetPatAsTrailing
-  deriving (Eq, Show, Ord, Data)
-
---------------------------------------------------------------------------------
-
-data NixSetPatAs p = NixSetPatAs
-  { nspaAnn :: XNixSetPatAs p,
-    nspaLocation :: NixSetPatAsLocation,
-    -- | @x@{...}@
-    nspaVar :: LNixBinderName p
-  }
-
-deriving instance (Data p, Data (XNixSetPatAs p), Data (LNixBinderName p)) => Data (NixSetPatAs p)
-
-deriving instance (Show (XNixSetPatAs p), Show (LNixBinderName p)) => Show (NixSetPatAs p)
-
-type LNixSetPatAs p = XRec p (NixSetPatAs p)
-
---------------------------------------------------------------------------------
-
-data NixSetPatBinding p = NixSetPatBinding
-  { nspbAnn :: XNixSetPatBinding p,
-    -- | @{a}@
-    nspbVar :: LNixBinderName p,
-    -- | @{a ? b}@
-    nspbDefault :: Maybe (LNixExpr p)
-  }
-
-deriving instance (Data p, Data (XNixSetPatBinding p), Data (LNixBinderName p), Data (LNixExpr p)) => Data (NixSetPatBinding p)
-
-deriving instance (Show (XNixSetPatBinding p), Show (LNixBinderName p), Show (LNixExpr p)) => Show (NixSetPatBinding p)
-
-type LNixSetPatBinding p = XRec p (NixSetPatBinding p)
-
---------------------------------------------------------------------------------
-
--- | Whether the pattern accepts unknown arguments
-data NixSetPatEllipses
-  = NixSetPatIsEllipses
-  | NixSetPatNotEllipses
-  deriving (Show, Eq, Ord, Data)
-
-data NixFuncPat p
-  = -- | @x: ...@
-    NixVarPat (XNixVarPat p) (LNixBinderName p)
-  | -- | @x@{a, b ? c, d, ...}: ...@
-    NixSetPat (XNixSetPat p) NixSetPatEllipses (Maybe (LNixSetPatAs p)) [LNixSetPatBinding p]
-  | XNixFuncPat !(XXNixFuncPat p)
-
-deriving instance
-  ( Data p,
-    Data (LNixBinderName p),
-    Data (XNixVarPat p),
-    Data (XNixSetPat p),
-    Data (XXNixFuncPat p),
-    Data (LNixSetPatAs p),
-    Data (LNixSetPatBinding p)
-  ) =>
-  Data (NixFuncPat p)
-
-deriving instance
-  ( Show (LNixBinderName p),
-    Show (XNixVarPat p),
-    Show (XNixSetPat p),
-    Show (XXNixFuncPat p),
-    Show (LNixSetPatAs p),
-    Show (LNixSetPatBinding p)
-  ) =>
-  Show (NixFuncPat p)
-
-type LNixFuncPat p = XRec p (NixFuncPat p)
-
-type family XNixVarPat p
-
-type family XNixSetPat p
-
-type family XNixSetPatAs p
-
-type family XNixSetPatBinding p
-
-type family XXNixFuncPat p
-
---------------------------------------------------------------------------------
+  | -- | @|>@, as in @x |> f@. Nix only allows this and @<|@ with the
+    -- experimental feature @pipe-operators@.
+    OpPipeInto
+  | -- | @<|@, as in @f <| x@.
+    OpPipeFrom
+  deriving (Show, Eq, Ord, Enum, Bounded, Data)
+
+-- | Whether a set is @rec@.
 data NixSetIsRecursive
-  = -- | @rec {...}@
+  = -- | @rec { ... }@
     NixSetRecursive
-  | -- | @{...}@
+  | -- | @{ ... }@
     NixSetNonRecursive
   deriving (Show, Eq, Ord, Data)
 
 --------------------------------------------------------------------------------
 
-data NixExpr p
-  = -- | @x@
-    NixVar (XNixVar p) (LNixVarName p)
-  | -- | See 'NixLit'
-    NixLit (XNixLit p) (LNixLit p)
-  | -- | Parenthesized expr - the pretty printer won't add parens
-    NixPar (XNixPar p) (LNixExpr p)
-  | -- | See 'NixString'
-    NixString (XNixString p) (LNixString p)
-  | -- | See 'NixPath'
-    NixPath (XNixPath p) (LNixPath p)
-  | -- | @<nixpkgs>@
-    NixEnvPath (XNixEnvPath p) (XRec p Text)
-  | -- | See 'LNixFuncPat'
-    NixLam (XNixLam p) (LNixFuncPat p) (LNixExpr p)
-  | -- | @f x@
-    NixApp (XNixApp p) (LNixExpr p) (LNixExpr p)
-  | -- | @a + b@, @a >= b@, @a // b@...
-    NixBinApp (XNixBinApp p) BinaryOp (LNixExpr p) (LNixExpr p)
-  | -- | @!a@
-    NixNotApp (XNixNotApp p) (LNixExpr p)
-  | -- | @-a@
-    NixNegApp (XNixNegApp p) (LNixExpr p)
-  | -- | @[ a b c ]@
-    NixList (XNixList p) [LNixExpr p]
-  | -- | See 'NixSetRecursive' and 'NixBinding'
-    NixSet (XNixSet p) NixSetIsRecursive (LNixBindings p)
-  | -- | @let a = 1; in b@, @let inherit (a) b; in c@
-    -- Note: legacy let body syntax is not supported
-    NixLet (XNixLet p) (LNixBindings p) (LNixExpr p)
-  | -- | @a ? b@
-    NixHasAttr (XNixHasAttr p) (LNixExpr p) (LNixAttrPath p)
-  | -- | @a.b or c@
-    NixSelect (XNixSelect p) (LNixExpr p) (LNixAttrPath p) (Maybe (LNixExpr p))
-  | -- | @if a then b else c@
-    NixIf (XNixIf p) (LNixExpr p) (LNixExpr p) (LNixExpr p)
-  | -- | @with a; b@
-    NixWith (XNixWith p) (LNixExpr p) (LNixExpr p)
-  | -- | @assert a; b@
-    NixAssert (XNixAssert p) (LNixExpr p) (LNixExpr p)
-  | XNixExpr !(XXNixExpr p)
+-- | The kind of a string.
+data NixStringKind
+  = -- | @"..."@
+    NixDoubleQuoted
+  | -- | @\'\'...\'\'@
+    --
+    -- The text of an indented string is kept as written: common indentation
+    -- is not stripped.
+    --
+    -- An escaped line break (@\'\'\\n@) is decoded like a real one. Nix
+    -- does not count it when stripping indentation, so such a string can
+    -- change its value if it is printed from scratch (after
+    -- 'Nix.Lang.Types.Ps.toSyn'). Parsed strings are printed as written.
+    NixIndented
+  deriving (Show, Eq, Ord, Data)
 
-deriving instance
-  ( Data p,
-    Data (LNixVarName p),
-    Data (XNixVar p),
-    Data (XNixLit p),
-    Data (LNixLit p),
-    Data (XNixPar p),
-    Data (LNixExpr p),
-    Data (XNixString p),
-    Data (LNixString p),
-    Data (LNixPath p),
-    Data (XNixPath p),
-    Data (XNixEnvPath p),
-    Data (XRec p Text),
-    Data (XNixLam p),
-    Data (LNixFuncPat p),
-    Data (XNixApp p),
-    Data (XNixBinApp p),
-    Data (XNixNotApp p),
-    Data (XNixNegApp p),
-    Data (XNixList p),
-    Data (XNixSet p),
-    Data (LNixBindings p),
-    Data (XNixLet p),
-    Data (XNixHasAttr p),
-    Data (LNixAttrPath p),
-    Data (XNixSelect p),
-    Data (XNixIf p),
-    Data (XNixWith p),
-    Data (XNixAssert p),
-    Data (XXNixExpr p)
-  ) =>
-  Data (NixExpr p)
-
-deriving instance
-  ( Show (LNixVarName p),
-    Show (XNixVar p),
-    Show (XNixLit p),
-    Show (LNixLit p),
-    Show (XNixPar p),
-    Show (LNixExpr p),
-    Show (XNixString p),
-    Show (LNixString p),
-    Show (LNixPath p),
-    Show (XNixPath p),
-    Show (XNixEnvPath p),
-    Show (XRec p Text),
-    Show (XNixLam p),
-    Show (LNixFuncPat p),
-    Show (XNixApp p),
-    Show (XNixBinApp p),
-    Show (XNixNotApp p),
-    Show (XNixNegApp p),
-    Show (XNixList p),
-    Show (XNixSet p),
-    Show (LNixBindings p),
-    Show (XNixLet p),
-    Show (XNixHasAttr p),
-    Show (LNixAttrPath p),
-    Show (XNixSelect p),
-    Show (XNixIf p),
-    Show (XNixWith p),
-    Show (XNixAssert p),
-    Show (XXNixExpr p)
-  ) =>
-  Show (NixExpr p)
-
-type family NixVarName p
-
-type LNixVarName p = XRec p (NixVarName p)
-
-type family NixBinderName p
-
-type LNixBinderName p = XRec p (NixBinderName p)
-
-type family NixAttrName p
-
-type LNixAttrName p = XRec p (NixAttrName p)
-
-type LNixExpr p = XRec p (NixExpr p)
-
-type family XXNixExpr p
-
-type family XNixApp p
-
-type family XNixPath p
-
-type family XNixEnvPath p
-
-type family XNixString p
-
-type family XNixBinApp p
-
-type family XNixNotApp p
-
-type family XNixNegApp p
-
-type family XNixList p
-
-type family XNixHasAttr p
-
-type family XNixIf p
-
-type family XNixWith p
-
-type family XNixAssert p
-
-type family XNixSelect p
-
-type family XNixSet p
-
-type family XNixLet p
-
-type family XNixLam p
-
-type family XNixVar p
-
-type family XNixLit p
-
-type family XNixPar p
+-- | A part of a string, of a path, or of a quoted attribute name.
+data NixStringPart p
+  = -- | Literal text, with escape sequences decoded. The line endings of a
+    -- double-quoted string are line feeds, whatever they are in the source.
+    NixStringLiteral (XAnn p AnnStringLiteral) Text
+  | -- | @${e}@
+    NixStringInterpol (XAnn p AnnInterpol) (NixExpr p)
 
 --------------------------------------------------------------------------------
+
+-- | An attribute name.
+data NixAttrKey p
+  = -- | @a@
+    NixStaticAttrKey (XAnn p AnnStaticKey) Text
+  | -- | @"a${b}"@
+    NixDynamicStringAttrKey (XAnn p AnnString) [NixStringPart p]
+  | -- | @${e}@
+    NixDynamicInterpolAttrKey (XAnn p AnnInterpol) (NixExpr p)
+
+-- | @a.b."c".${d}@
+data NixAttrPath p = NixAttrPath (XAnn p AnnAttrPath) (NonEmpty (NixAttrKey p))
+
+-- | A binding of a set or of a @let@.
+data NixBinding p
+  = -- | @a.b = e;@
+    NixNormalBinding (XAnn p AnnBinding) (NixAttrPath p) (NixExpr p)
+  | -- | @inherit a b;@ or @inherit (e) a b;@
+    NixInheritBinding (XAnn p AnnInherit) (Maybe (NixExpr p)) [NixAttrKey p]
+
+--------------------------------------------------------------------------------
+
+-- | The argument of a function.
+data NixFuncPat p
+  = -- | @x: ...@
+    NixVarPat (XAnn p AnnVarPat) Text
+  | -- | @args\@{ a, b ? c, ... }: ...@
+    NixSetPat (XAnn p AnnSetPat) NixSetPatHasEllipsis (Maybe (NixSetPatAs p)) [NixFormal p]
+
+-- | A formal argument: @a@ or @a ? default@.
+data NixFormal p = NixFormal (XAnn p AnnFormal) Text (Maybe (NixExpr p))
+
+-- | The @args\@@ part of a set pattern.
+data NixSetPatAs p = NixSetPatAs (XAnn p AnnSetPatAs) NixSetPatAsLocation Text
+
+-- | Where the name of a set pattern is.
+data NixSetPatAsLocation
+  = -- | @args\@{ ... }@
+    NixSetPatAsLeading
+  | -- | @{ ... }\@args@
+    NixSetPatAsTrailing
+  deriving (Show, Eq, Ord, Data)
+
+-- | Whether a set pattern accepts other attributes (@...@).
+data NixSetPatHasEllipsis
+  = -- | @{ a, ... }@
+    NixSetPatEllipsis
+  | -- | @{ a }@
+    NixSetPatNoEllipsis
+  deriving (Show, Eq, Ord, Data)
+
+--------------------------------------------------------------------------------
+-- Changing passes
+
+-- | A conversion of each annotation from pass @p@ to pass @q@. The proxy
+-- tells which node annotation is converted.
+type Reannotate p q = forall a. (FreshAnn a) => Proxy a -> XAnn p a -> XAnn q a
+
+-- | Convert a tree from one pass to another.
+--
+-- For instance, 'Nix.Lang.Types.Ps.toSyn' is @reannotate (\_ _ -> ())@.
+reannotate :: Reannotate p q -> NixExpr p -> NixExpr q
+reannotate f = expr
+  where
+    expr = \case
+      NixVar a x -> NixVar (f (Proxy @AnnVar) a) x
+      NixLit a l -> NixLit (f (Proxy @AnnLit) a) l
+      NixPar a e -> NixPar (f (Proxy @AnnPar) a) (expr e)
+      NixString a k parts -> NixString (f (Proxy @AnnString) a) k (stringPart <$> parts)
+      NixPath a parts -> NixPath (f (Proxy @AnnPath) a) (stringPart <$> parts)
+      NixEnvPath a p -> NixEnvPath (f (Proxy @AnnEnvPath) a) p
+      NixLam a pat body -> NixLam (f (Proxy @AnnLam) a) (funcPat pat) (expr body)
+      NixApp a g x -> NixApp (f (Proxy @AnnApp) a) (expr g) (expr x)
+      NixBinApp a op l r -> NixBinApp (f (Proxy @AnnBinApp) a) op (expr l) (expr r)
+      NixNotApp a e -> NixNotApp (f (Proxy @AnnUnary) a) (expr e)
+      NixNegApp a e -> NixNegApp (f (Proxy @AnnUnary) a) (expr e)
+      NixList a xs -> NixList (f (Proxy @AnnList) a) (expr <$> xs)
+      NixSet a r bs -> NixSet (f (Proxy @AnnSet) a) r (reannotateBinding f <$> bs)
+      NixLet a bs body -> NixLet (f (Proxy @AnnLet) a) (reannotateBinding f <$> bs) (expr body)
+      NixHasAttr a e p -> NixHasAttr (f (Proxy @AnnHasAttr) a) (expr e) (reannotateAttrPath f p)
+      NixSelect a e p d -> NixSelect (f (Proxy @AnnSelect) a) (expr e) (reannotateAttrPath f p) (expr <$> d)
+      NixIf a c t e -> NixIf (f (Proxy @AnnIf) a) (expr c) (expr t) (expr e)
+      NixWith a s body -> NixWith (f (Proxy @AnnWith) a) (expr s) (expr body)
+      NixAssert a c body -> NixAssert (f (Proxy @AnnAssert) a) (expr c) (expr body)
+    stringPart = reannotateStringPart f
+    funcPat = \case
+      NixVarPat a x -> NixVarPat (f (Proxy @AnnVarPat) a) x
+      NixSetPat a ell as formals ->
+        NixSetPat
+          (f (Proxy @AnnSetPat) a)
+          ell
+          ((\(NixSetPatAs a' loc x) -> NixSetPatAs (f (Proxy @AnnSetPatAs) a') loc x) <$> as)
+          ((\(NixFormal a' x d) -> NixFormal (f (Proxy @AnnFormal) a') x (expr <$> d)) <$> formals)
+
+reannotateStringPart :: Reannotate p q -> NixStringPart p -> NixStringPart q
+reannotateStringPart f = \case
+  NixStringLiteral a t -> NixStringLiteral (f (Proxy @AnnStringLiteral) a) t
+  NixStringInterpol a e -> NixStringInterpol (f (Proxy @AnnInterpol) a) (reannotate f e)
+
+reannotateAttrKey :: Reannotate p q -> NixAttrKey p -> NixAttrKey q
+reannotateAttrKey f = \case
+  NixStaticAttrKey a x -> NixStaticAttrKey (f (Proxy @AnnStaticKey) a) x
+  NixDynamicStringAttrKey a parts -> NixDynamicStringAttrKey (f (Proxy @AnnString) a) (reannotateStringPart f <$> parts)
+  NixDynamicInterpolAttrKey a e -> NixDynamicInterpolAttrKey (f (Proxy @AnnInterpol) a) (reannotate f e)
+
+reannotateAttrPath :: Reannotate p q -> NixAttrPath p -> NixAttrPath q
+reannotateAttrPath f (NixAttrPath a keys) = NixAttrPath (f (Proxy @AnnAttrPath) a) (reannotateAttrKey f <$> keys)
+
+-- | 'reannotate' for bindings.
+reannotateBinding :: Reannotate p q -> NixBinding p -> NixBinding q
+reannotateBinding f = \case
+  NixNormalBinding a p e -> NixNormalBinding (f (Proxy @AnnBinding) a) (reannotateAttrPath f p) (reannotate f e)
+  NixInheritBinding a s keys -> NixInheritBinding (f (Proxy @AnnInherit) a) (reannotate f <$> s) (reannotateAttrKey f <$> keys)
+
+--------------------------------------------------------------------------------
+-- Subexpressions
+
+-- | Syntax with expressions inside it.
+class HasChildren f where
+  -- | The expressions directly inside, in source order: the operands of an
+  -- expression, the values of bindings, interpolations and the defaults of
+  -- formal arguments.
+  --
+  -- With "Lens.Micro", @'Lens.Micro.cosmosOf' children@ reaches an
+  -- expression and every expression inside it, and
+  -- @'Lens.Micro.transformOf' children f@ rewrites every expression with
+  -- @f@, from the leaves up:
+  --
+  -- > -- The variables used in an expression.
+  -- > variables :: NixExpr p -> [Text]
+  -- > variables e = [x | NixVar _ x <- toListOf (cosmosOf children) e]
+  children :: Traversal' (f p) (NixExpr p)
+
+instance HasChildren NixExpr where
+  children f = \case
+    NixPar a e -> NixPar a <$> f e
+    NixString a k parts -> NixString a k <$> traverse (children f) parts
+    NixPath a parts -> NixPath a <$> traverse (children f) parts
+    NixLam a p body -> NixLam a <$> children f p <*> f body
+    NixApp a g x -> NixApp a <$> f g <*> f x
+    NixBinApp a op l r -> NixBinApp a op <$> f l <*> f r
+    NixNotApp a e -> NixNotApp a <$> f e
+    NixNegApp a e -> NixNegApp a <$> f e
+    NixList a xs -> NixList a <$> traverse f xs
+    NixSet a r bs -> NixSet a r <$> traverse (children f) bs
+    NixLet a bs body -> NixLet a <$> traverse (children f) bs <*> f body
+    NixHasAttr a e p -> NixHasAttr a <$> f e <*> children f p
+    NixSelect a e p d -> NixSelect a <$> f e <*> children f p <*> traverse f d
+    NixIf a c t e -> NixIf a <$> f c <*> f t <*> f e
+    NixWith a s body -> NixWith a <$> f s <*> f body
+    NixAssert a c body -> NixAssert a <$> f c <*> f body
+    e -> pure e
+
+instance HasChildren NixStringPart where
+  children f = \case
+    NixStringInterpol a e -> NixStringInterpol a <$> f e
+    p -> pure p
+
+instance HasChildren NixAttrKey where
+  children f = \case
+    NixDynamicStringAttrKey a parts -> NixDynamicStringAttrKey a <$> traverse (children f) parts
+    NixDynamicInterpolAttrKey a e -> NixDynamicInterpolAttrKey a <$> f e
+    k -> pure k
+
+instance HasChildren NixAttrPath where
+  children f (NixAttrPath a keys) = NixAttrPath a <$> traverse (children f) keys
+
+instance HasChildren NixBinding where
+  children f = \case
+    NixNormalBinding a p e -> NixNormalBinding a <$> children f p <*> f e
+    NixInheritBinding a s keys -> NixInheritBinding a <$> traverse f s <*> traverse (children f) keys
+
+instance HasChildren NixFuncPat where
+  children f = \case
+    NixSetPat a ell as formals -> NixSetPat a ell as <$> traverse (children f) formals
+    p -> pure p
+
+instance HasChildren NixFormal where
+  children f (NixFormal a x d) = NixFormal a x <$> traverse f d
+
+--------------------------------------------------------------------------------
+
+deriving instance (ForallAnn Show p) => Show (NixExpr p)
+
+deriving instance (ForallAnn Show p) => Show (NixStringPart p)
+
+deriving instance (ForallAnn Show p) => Show (NixAttrKey p)
+
+deriving instance (ForallAnn Show p) => Show (NixAttrPath p)
+
+deriving instance (ForallAnn Show p) => Show (NixBinding p)
+
+deriving instance (ForallAnn Show p) => Show (NixFuncPat p)
+
+deriving instance (ForallAnn Show p) => Show (NixFormal p)
+
+deriving instance (ForallAnn Show p) => Show (NixSetPatAs p)
+
+deriving instance (ForallAnn Eq p) => Eq (NixExpr p)
+
+deriving instance (ForallAnn Eq p) => Eq (NixStringPart p)
+
+deriving instance (ForallAnn Eq p) => Eq (NixAttrKey p)
+
+deriving instance (ForallAnn Eq p) => Eq (NixAttrPath p)
+
+deriving instance (ForallAnn Eq p) => Eq (NixBinding p)
+
+deriving instance (ForallAnn Eq p) => Eq (NixFuncPat p)
+
+deriving instance (ForallAnn Eq p) => Eq (NixFormal p)
+
+deriving instance (ForallAnn Eq p) => Eq (NixSetPatAs p)
+
+deriving instance (Data p, ForallAnn Data p) => Data (NixExpr p)
+
+deriving instance (Data p, ForallAnn Data p) => Data (NixStringPart p)
+
+deriving instance (Data p, ForallAnn Data p) => Data (NixAttrKey p)
+
+deriving instance (Data p, ForallAnn Data p) => Data (NixAttrPath p)
+
+deriving instance (Data p, ForallAnn Data p) => Data (NixBinding p)
+
+deriving instance (Data p, ForallAnn Data p) => Data (NixFuncPat p)
+
+deriving instance (Data p, ForallAnn Data p) => Data (NixFormal p)
+
+deriving instance (Data p, ForallAnn Data p) => Data (NixSetPatAs p)

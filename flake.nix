@@ -21,23 +21,22 @@
       {
         packages.default = haskellPackages.nix-lang;
         packages.nix-lang = haskellPackages.nix-lang;
-        packages.nix-lang-qq = haskellPackages.nix-lang-qq;
-        devShells.default =
-          with haskell.lib;
-          (addBuildTools (haskellPackages.nix-lang-qq) [
+        devShells.default = haskellPackages.shellFor {
+          packages = p: [ p.nix-lang ];
+          nativeBuildInputs = [
             haskell-language-server
             cabal-install
             nixfmt
             nix
-          ]).envFunc
-            { };
+          ];
+        };
       }
     )
     // {
       overlays.default = final: prev: {
         haskellPackages = prev.haskellPackages.override (old: {
           overrides = final.lib.composeExtensions (old.overrides or (_: _: { })) (
-            hself: hsuper: {
+            _: _: {
               nix-lang =
                 final.haskell.lib.overrideCabal
                   (final.haskell.lib.addTestToolDepends (prev.haskellPackages.callCabal2nix "nix-lang" ./. { }) [
@@ -50,7 +49,6 @@
                       export NIX_PATH="nixpkgs=${final.path}"
                     '';
                   });
-              nix-lang-qq = hself.callCabal2nix "nix-lang-qq" ./nix-lang-qq { };
             }
           );
         });

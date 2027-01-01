@@ -1,41 +1,37 @@
-{-# LANGUAGE DeriveDataTypeable #-}
-
--- | Fresh syntax-tree specialization with smart constructors.
+-- | The syntactic pass: annotation-free trees for building Nix code by hand.
 --
--- This is the AST you reach for when you are building Nix code yourself rather
--- than recovering it from an existing file.
+-- Such trees are rendered with "Nix.Lang.RFCPrint", and can be spliced into a
+-- parsed file with 'Nix.Lang.Edit.fromSyn'.
 --
--- It gives you the concrete type aliases for the annotation-free pass together
--- with smart constructors such as 'mkVar', 'mkApp', and 'mkSet'. These trees are
--- the natural input to 'Nix.Lang.RFCPrint'.
---
--- Example construction:
---
--- @
--- import Nix.Lang.Types.Syn (Expr, mkLet, mkNormalBinding, mkVar)
---
--- expr :: Expr
--- expr = mkLet [mkNormalBinding (mkVar "x") (mkVar "y")] (mkVar "x")
--- @
+-- > import Nix.Lang.RFCPrint (formatExpr)
+-- > import Nix.Lang.Types.Syn
+-- >
+-- > example :: Expr
+-- > example = mkLet [mkBinding "x" (mkInt 1)] (mkBinApp OpAdd (mkVar "x") (mkInt 2))
+-- >
+-- > -- formatExpr example == "let\n  x = 1;\nin\nx + 2"
 module Nix.Lang.Types.Syn
   ( Syn,
     Expr,
-    Binding,
-    AttrPath,
-    AttrKey,
-    FuncPat,
-    Lit,
     StringPart,
-    NString,
-    Path,
+    AttrKey,
+    AttrPath,
+    Binding,
+    FuncPat,
+    Formal,
     SetPatAs,
-    SetPatBinding,
+
+    -- * Expressions
     mkVar,
     mkLit,
+    mkInt,
+    mkFloat,
+    mkBool,
+    mkTrue,
+    mkFalse,
+    mkNull,
+    mkUri,
     mkPar,
-    mkString,
-    mkPath,
-    mkEnvPath,
     mkLam,
     mkApp,
     mkBinApp,
@@ -48,282 +44,91 @@ module Nix.Lang.Types.Syn
     mkHasAttr,
     mkSelect,
     mkSelectOr,
+    mkVarPath,
     mkIf,
     mkWith,
     mkAssert,
-    mkUriLit,
-    mkIntegerLit,
-    mkFloatLit,
-    mkBooleanLit,
-    mkNullLit,
-    mkUri,
-    mkInt,
-    mkFloat,
-    mkBool,
-    mkTrue,
-    mkFalse,
-    mkNull,
-    mkStringLiteral,
-    mkInterpol,
-    mkDoubleQuotedString,
-    mkIndentedNString,
+
+    -- * Strings and paths
     mkText,
     mkIndentedText,
-    mkLiteralPath,
+    mkString,
+    mkIndentedString,
+    mkStringLiteral,
+    mkInterpol,
+    mkPath,
     mkInterpolatedPath,
+    mkEnvPath,
+
+    -- * Attributes and bindings
     mkAttr,
     mkQuotedAttr,
-    mkDynamicAttr,
-    mkInterpolatedAttr,
-    mkAttrs,
+    mkStringAttr,
+    mkInterpolAttr,
     mkAttrPath,
-    mkNormalBinding,
+    mkAttrs,
     mkBinding,
-    mkBindingPath,
-    mkInheritKeys,
+    mkNormalBinding,
     mkInherit,
-    mkInheritFromKeys,
     mkInheritFrom,
-    mkOptionalBinding,
-    mkOptionalBindingPath,
-    mkStaticSet,
-    mkStaticRecSet,
-    mkStaticLet,
-    mkSelectAttrs,
-    mkSelectOrAttrs,
-    mkHasAttrs,
+
+    -- * Function arguments
     mkVarPat,
     mkSetPat,
-    mkSetPatBinding,
+    mkFormals,
+    mkFormal,
     mkSetPatAs,
+
+    -- * Re-exports
+    module Nix.Lang.Types,
   )
 where
 
 import Data.Data (Data)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
+import qualified Data.Text as T
 import Nix.Lang.Types
 
--- | Syntax (or synthetic) pass
-data Syn deriving (Data)
+-- | The syntactic pass. Its annotations are all @()@.
+data Syn
+  deriving (Data)
 
-type instance XRec Syn a = a
-
-instance UnXRec Syn where
-  unXRec _ = id
-
-type instance NixVarName Syn = Text
-
-type instance NixBinderName Syn = Text
-
-type instance NixAttrName Syn = Text
-
-type instance XNixUri Syn = NoExtF
-
-type instance XNixInteger Syn = NoExtF
-
-type instance XNixFloat Syn = NoExtF
-
-type instance XNixBoolean Syn = NoExtF
-
-type instance XNixNull Syn = NoExtF
-
-type instance XXNixLit Syn = NoExtC
-
-type instance XNixStringLiteral Syn = NoExtF
-
-type instance XNixStringInterpol Syn = NoExtF
-
-type instance XXNixStringPart Syn = NoExtC
-
-type instance XNixDoubleQuotesString Syn = NoExtF
-
-type instance XNixDoubleSingleQuotesString Syn = NoExtF
-
-type instance XXNixString Syn = NoExtC
-
-type instance XNixLiteralPath Syn = NoExtF
-
-type instance XNixInterpolPath Syn = NoExtF
-
-type instance XXNixPath Syn = NoExtC
-
-type instance XNixStaticAttrKey Syn = NoExtF
-
-type instance XNixDynamicStringAttrKey Syn = NoExtF
-
-type instance XNixDynamicInterpolAttrKey Syn = NoExtF
-
-type instance XXNixAttrKey Syn = NoExtC
-
-type instance XNixAttrPath Syn = NoExtF
-
-type instance XNixNormalBinding Syn = NoExtF
-
-type instance XNixInheritBinding Syn = NoExtF
-
-type instance XXNixBinding Syn = NoExtC
-
-type instance XNixVarPat Syn = NoExtF
-
-type instance XNixSetPat Syn = NoExtF
-
-type instance XNixSetPatAs Syn = NoExtF
-
-type instance XNixSetPatBinding Syn = NoExtF
-
-type instance XXNixFuncPat Syn = NoExtC
-
-type instance XNixVar Syn = NoExtF
-
-type instance XNixLit Syn = NoExtF
-
-type instance XNixPar Syn = NoExtF
-
-type instance XNixString Syn = NoExtF
-
-type instance XNixPath Syn = NoExtF
-
-type instance XNixEnvPath Syn = NoExtF
-
-type instance XNixLam Syn = NoExtF
-
-type instance XNixApp Syn = NoExtF
-
-type instance XNixBinApp Syn = NoExtF
-
-type instance XNixNotApp Syn = NoExtF
-
-type instance XNixNegApp Syn = NoExtF
-
-type instance XNixList Syn = NoExtF
-
-type instance XNixSet Syn = NoExtF
-
-type instance XNixLet Syn = NoExtF
-
-type instance XNixHasAttr Syn = NoExtF
-
-type instance XNixSelect Syn = NoExtF
-
-type instance XNixIf Syn = NoExtF
-
-type instance XNixWith Syn = NoExtF
-
-type instance XNixAssert Syn = NoExtF
-
-type instance XXNixExpr Syn = NoExtC
+type instance XAnn Syn a = ()
 
 type Expr = NixExpr Syn
 
-type Binding = NixBinding Syn
-
-type AttrPath = NixAttrPath Syn
+type StringPart = NixStringPart Syn
 
 type AttrKey = NixAttrKey Syn
 
+type AttrPath = NixAttrPath Syn
+
+type Binding = NixBinding Syn
+
 type FuncPat = NixFuncPat Syn
 
-type Lit = NixLit Syn
-
-type StringPart = NixStringPart Syn
-
-type NString = NixString Syn
-
-type Path = NixPath Syn
+type Formal = NixFormal Syn
 
 type SetPatAs = NixSetPatAs Syn
 
-type SetPatBinding = NixSetPatBinding Syn
+--------------------------------------------------------------------------------
+-- Expressions
 
 mkVar :: Text -> Expr
-mkVar = NixVar NoExtF
+mkVar = NixVar ()
 
-mkLit :: Lit -> Expr
-mkLit = NixLit NoExtF
-
-mkPar :: Expr -> Expr
-mkPar = NixPar NoExtF
-
-mkString :: NString -> Expr
-mkString = NixString NoExtF
-
-mkPath :: Path -> Expr
-mkPath = NixPath NoExtF
-
-mkEnvPath :: Text -> Expr
-mkEnvPath = NixEnvPath NoExtF
-
-mkLam :: FuncPat -> Expr -> Expr
-mkLam = NixLam NoExtF
-
-mkApp :: Expr -> Expr -> Expr
-mkApp = NixApp NoExtF
-
-mkBinApp :: BinaryOp -> Expr -> Expr -> Expr
-mkBinApp = NixBinApp NoExtF
-
-mkNot :: Expr -> Expr
-mkNot = NixNotApp NoExtF
-
-mkNeg :: Expr -> Expr
-mkNeg = NixNegApp NoExtF
-
-mkList :: [Expr] -> Expr
-mkList = NixList NoExtF
-
-mkSet :: [Binding] -> Expr
-mkSet = NixSet NoExtF NixSetNonRecursive
-
-mkRecSet :: [Binding] -> Expr
-mkRecSet = NixSet NoExtF NixSetRecursive
-
-mkLet :: [Binding] -> Expr -> Expr
-mkLet = NixLet NoExtF
-
-mkHasAttr :: Expr -> AttrPath -> Expr
-mkHasAttr = NixHasAttr NoExtF
-
-mkSelect :: Expr -> AttrPath -> Expr
-mkSelect expr path' = NixSelect NoExtF expr path' Nothing
-
-mkSelectOr :: Expr -> AttrPath -> Expr -> Expr
-mkSelectOr expr path' fallback = NixSelect NoExtF expr path' (Just fallback)
-
-mkIf :: Expr -> Expr -> Expr -> Expr
-mkIf = NixIf NoExtF
-
-mkWith :: Expr -> Expr -> Expr
-mkWith = NixWith NoExtF
-
-mkAssert :: Expr -> Expr -> Expr
-mkAssert = NixAssert NoExtF
-
-mkUriLit :: Text -> Lit
-mkUriLit = NixUri NoExtF
-
-mkIntegerLit :: Integer -> Lit
-mkIntegerLit = NixInteger NoExtF
-
-mkFloatLit :: Float -> Lit
-mkFloatLit = NixFloat NoExtF
-
-mkBooleanLit :: Bool -> Lit
-mkBooleanLit = NixBoolean NoExtF
-
-mkNullLit :: Lit
-mkNullLit = NixNull NoExtF
-
-mkUri :: Text -> Expr
-mkUri = mkLit . mkUriLit
+mkLit :: NixLiteral -> Expr
+mkLit = NixLit ()
 
 mkInt :: Integer -> Expr
-mkInt = mkLit . mkIntegerLit
+mkInt = mkLit . NixInteger
 
-mkFloat :: Float -> Expr
-mkFloat = mkLit . mkFloatLit
+mkFloat :: Double -> Expr
+mkFloat = mkLit . NixFloat
 
 mkBool :: Bool -> Expr
-mkBool = mkLit . mkBooleanLit
+mkBool = mkLit . NixBoolean
 
 mkTrue :: Expr
 mkTrue = mkBool True
@@ -332,106 +137,166 @@ mkFalse :: Expr
 mkFalse = mkBool False
 
 mkNull :: Expr
-mkNull = mkLit mkNullLit
+mkNull = mkLit NixNull
+
+mkUri :: Text -> Expr
+mkUri = mkLit . NixUri
+
+mkPar :: Expr -> Expr
+mkPar = NixPar ()
+
+mkLam :: FuncPat -> Expr -> Expr
+mkLam = NixLam ()
+
+mkApp :: Expr -> Expr -> Expr
+mkApp = NixApp ()
+
+mkBinApp :: BinaryOp -> Expr -> Expr -> Expr
+mkBinApp = NixBinApp ()
+
+mkNot :: Expr -> Expr
+mkNot = NixNotApp ()
+
+mkNeg :: Expr -> Expr
+mkNeg = NixNegApp ()
+
+mkList :: [Expr] -> Expr
+mkList = NixList ()
+
+mkSet :: [Binding] -> Expr
+mkSet = NixSet () NixSetNonRecursive
+
+mkRecSet :: [Binding] -> Expr
+mkRecSet = NixSet () NixSetRecursive
+
+mkLet :: [Binding] -> Expr -> Expr
+mkLet = NixLet ()
+
+mkHasAttr :: Expr -> AttrPath -> Expr
+mkHasAttr = NixHasAttr ()
+
+mkSelect :: Expr -> AttrPath -> Expr
+mkSelect e path = NixSelect () e path Nothing
+
+-- | A variable and the attributes selected from it, such as
+-- @dockerTools.pullImage@ from @mkVarPath "dockerTools" ["pullImage"]@.
+-- Names are quoted when printed if they need to be, as in @lib."2.0"@.
+mkVarPath :: Text -> [Text] -> Expr
+mkVarPath x = \case
+  [] -> mkVar x
+  n : ns -> mkSelect (mkVar x) (mkAttrs (n :| ns))
+
+-- | @e.path or fallback@
+mkSelectOr :: Expr -> AttrPath -> Expr -> Expr
+mkSelectOr e path fallback = NixSelect () e path (Just fallback)
+
+mkIf :: Expr -> Expr -> Expr -> Expr
+mkIf = NixIf ()
+
+mkWith :: Expr -> Expr -> Expr
+mkWith = NixWith ()
+
+mkAssert :: Expr -> Expr -> Expr
+mkAssert = NixAssert ()
+
+--------------------------------------------------------------------------------
+-- Strings and paths
+
+-- | A double-quoted string with the given contents. Quotes, backslashes and
+-- @${@ are escaped when printed, so the value of the string is the text.
+mkText :: Text -> Expr
+mkText t = mkString [mkStringLiteral t | not (T.null t)]
+
+-- | An indented string with the given contents.
+mkIndentedText :: Text -> Expr
+mkIndentedText t = mkIndentedString [mkStringLiteral t | not (T.null t)]
+
+-- | A double-quoted string.
+mkString :: [StringPart] -> Expr
+mkString = NixString () NixDoubleQuoted
+
+-- | An indented (@\'\'...\'\'@) string.
+mkIndentedString :: [StringPart] -> Expr
+mkIndentedString = NixString () NixIndented
 
 mkStringLiteral :: Text -> StringPart
-mkStringLiteral = NixStringLiteral NoExtF
+mkStringLiteral = NixStringLiteral ()
 
 mkInterpol :: Expr -> StringPart
-mkInterpol = NixStringInterpol NoExtF
+mkInterpol = NixStringInterpol ()
 
-mkDoubleQuotedString :: [StringPart] -> NString
-mkDoubleQuotedString = NixDoubleQuotesString NoExtF
+-- | A path without interpolation, such as @./foo/bar.nix@.
+mkPath :: Text -> Expr
+mkPath p = mkInterpolatedPath [mkStringLiteral p]
 
-mkIndentedNString :: [StringPart] -> NString
-mkIndentedNString = NixDoubleSingleQuotesString NoExtF
+mkInterpolatedPath :: [StringPart] -> Expr
+mkInterpolatedPath = NixPath ()
 
-mkText :: Text -> Expr
-mkText value = mkString (mkDoubleQuotedString [mkStringLiteral value])
+-- | @<p>@
+mkEnvPath :: Text -> Expr
+mkEnvPath = NixEnvPath ()
 
-mkIndentedText :: Text -> Expr
-mkIndentedText value = mkString (mkIndentedNString [mkStringLiteral value])
+--------------------------------------------------------------------------------
+-- Attributes and bindings
 
-mkLiteralPath :: Text -> Path
-mkLiteralPath = NixLiteralPath NoExtF
-
-mkInterpolatedPath :: [StringPart] -> Path
-mkInterpolatedPath = NixInterpolPath NoExtF
-
+-- | An attribute name, printed in quotes if it is not an identifier or is a
+-- keyword, as in @"if"@ or @"Cargo.lock"@.
 mkAttr :: Text -> AttrKey
-mkAttr = NixStaticAttrKey NoExtF
+mkAttr = NixStaticAttrKey ()
 
+-- | An attribute name in quotes, even if it does not need them, as in
+-- @"foo"@. 'mkAttr' quotes only the names that need it.
 mkQuotedAttr :: Text -> AttrKey
-mkQuotedAttr value = mkDynamicAttr [mkStringLiteral value]
+mkQuotedAttr t = mkStringAttr [mkStringLiteral t | not (T.null t)]
 
-mkDynamicAttr :: [StringPart] -> AttrKey
-mkDynamicAttr = NixDynamicStringAttrKey NoExtF
+-- | A quoted attribute name with interpolations, such as @"${a}-b"@.
+mkStringAttr :: [StringPart] -> AttrKey
+mkStringAttr = NixDynamicStringAttrKey ()
 
-mkInterpolatedAttr :: Expr -> AttrKey
-mkInterpolatedAttr = NixDynamicInterpolAttrKey NoExtF
+-- | @${e}@
+mkInterpolAttr :: Expr -> AttrKey
+mkInterpolAttr = NixDynamicInterpolAttrKey ()
 
-mkAttrs :: [Text] -> AttrPath
+mkAttrPath :: NonEmpty AttrKey -> AttrPath
+mkAttrPath = NixAttrPath ()
+
+-- | An attribute path of plain names.
+mkAttrs :: NonEmpty Text -> AttrPath
 mkAttrs = mkAttrPath . fmap mkAttr
 
-mkAttrPath :: [AttrKey] -> AttrPath
-mkAttrPath = NixAttrPath NoExtF
+-- | @name = e;@, with the name quoted if it needs to be (see 'mkAttr').
+mkBinding :: Text -> Expr -> Binding
+mkBinding name = mkNormalBinding (mkAttrs (pure name))
 
+-- | @path = e;@
 mkNormalBinding :: AttrPath -> Expr -> Binding
-mkNormalBinding = NixNormalBinding NoExtF
+mkNormalBinding = NixNormalBinding ()
 
-mkBinding :: [Text] -> Expr -> Binding
-mkBinding pathParts value = mkBindingPath (fmap mkAttr pathParts) value
-
-mkBindingPath :: [AttrKey] -> Expr -> Binding
-mkBindingPath keys value = mkNormalBinding (mkAttrPath keys) value
-
-mkInheritKeys :: [AttrKey] -> Binding
-mkInheritKeys = mkInheritBinding Nothing
-
+-- | @inherit a b;@
 mkInherit :: [Text] -> Binding
-mkInherit = mkInheritKeys . fmap mkAttr
+mkInherit = NixInheritBinding () Nothing . fmap mkAttr
 
-mkInheritFromKeys :: Expr -> [AttrKey] -> Binding
-mkInheritFromKeys scope = mkInheritBinding (Just scope)
-
+-- | @inherit (scope) a b;@
 mkInheritFrom :: Expr -> [Text] -> Binding
-mkInheritFrom scope = mkInheritFromKeys scope . fmap mkAttr
+mkInheritFrom scope = NixInheritBinding () (Just scope) . fmap mkAttr
 
-mkOptionalBinding :: [Text] -> Maybe Expr -> [Binding]
-mkOptionalBinding pathParts = maybe [] (pure . mkBinding pathParts)
-
-mkOptionalBindingPath :: [AttrKey] -> Maybe Expr -> [Binding]
-mkOptionalBindingPath keys = maybe [] (pure . mkBindingPath keys)
-
-mkStaticSet :: [(Text, Expr)] -> Expr
-mkStaticSet = mkSet . fmap (uncurry (mkBinding . pure))
-
-mkStaticRecSet :: [(Text, Expr)] -> Expr
-mkStaticRecSet = mkRecSet . fmap (uncurry (mkBinding . pure))
-
-mkStaticLet :: [(Text, Expr)] -> Expr -> Expr
-mkStaticLet bindings body = mkLet (fmap (uncurry (mkBinding . pure)) bindings) body
-
-mkSelectAttrs :: Expr -> [Text] -> Expr
-mkSelectAttrs expr = mkSelect expr . mkAttrs
-
-mkSelectOrAttrs :: Expr -> [Text] -> Expr -> Expr
-mkSelectOrAttrs expr pathParts fallback = mkSelectOr expr (mkAttrs pathParts) fallback
-
-mkHasAttrs :: Expr -> [Text] -> Expr
-mkHasAttrs expr = mkHasAttr expr . mkAttrs
+--------------------------------------------------------------------------------
+-- Function arguments
 
 mkVarPat :: Text -> FuncPat
-mkVarPat = NixVarPat NoExtF
+mkVarPat = NixVarPat ()
 
-mkSetPat :: NixSetPatEllipses -> Maybe (NixSetPatAs Syn) -> [NixSetPatBinding Syn] -> FuncPat
-mkSetPat = NixSetPat NoExtF
+mkSetPat :: NixSetPatHasEllipsis -> Maybe SetPatAs -> [Formal] -> FuncPat
+mkSetPat = NixSetPat ()
 
-mkSetPatBinding :: Text -> Maybe Expr -> NixSetPatBinding Syn
-mkSetPatBinding = NixSetPatBinding NoExtF
+-- | A formal argument, with an optional default.
+mkFormal :: Text -> Maybe Expr -> Formal
+mkFormal = NixFormal ()
 
-mkSetPatAs :: NixSetPatAsLocation -> Text -> NixSetPatAs Syn
-mkSetPatAs location name = NixSetPatAs NoExtF location name
+-- | An argument set of names without defaults, such as @{ lib, stdenv }@,
+-- for 'mkLam'.
+mkFormals :: [Text] -> FuncPat
+mkFormals names = mkSetPat NixSetPatNoEllipsis Nothing [mkFormal n Nothing | n <- names]
 
-mkInheritBinding :: Maybe Expr -> [AttrKey] -> Binding
-mkInheritBinding = NixInheritBinding NoExtF
+mkSetPatAs :: NixSetPatAsLocation -> Text -> SetPatAs
+mkSetPatAs = NixSetPatAs ()

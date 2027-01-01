@@ -1,531 +1,394 @@
-{-# LANGUAGE DeriveDataTypeable #-}
-
--- | Annotation and exact-print support types for the parsed Nix AST.
+-- | The annotations of parsed ('Nix.Lang.Types.Ps.Ps') trees.
 --
--- These types record token spans, token deltas, and comment ownership for the
--- parsed pass. Exact printing and edit repair both work by preserving or
--- rebuilding this information.
-module Nix.Lang.Annotation where
+-- Every token of the source (a keyword, a delimiter, an identifier, a run of
+-- string text) is a t'Tok', which holds the /trivia/ in front of it: the
+-- whitespace and comments since the previous token. The indentation of a
+-- line is stored relative to the node around it ('Indent'), so that code
+-- follows its surroundings when it is moved; "Nix.Lang.ExactPrint" explains
+-- how.
+module Nix.Lang.Annotation
+  ( -- * Source locations
+    SrcLoc (..),
+    SrcSpan (..),
+    startLoc,
+    advanceLoc,
+
+    -- * Trivia
+    Trivia,
+    TriviaItem (..),
+    isComment,
+    hasNewline,
+
+    -- * Tokens
+    Tok (..),
+    freshTok,
+
+    -- * Node annotations
+    FreshAnn (..),
+    AnnVar (..),
+    AnnLit (..),
+    AnnPar (..),
+    AnnString (..),
+    AnnStringLiteral (..),
+    AnnInterpol (..),
+    AnnPath (..),
+    AnnEnvPath (..),
+    AnnLam (..),
+    AnnApp (..),
+    AnnBinApp (..),
+    AnnUnary (..),
+    AnnList (..),
+    AnnSet (..),
+    AnnLet (..),
+    AnnHasAttr (..),
+    AnnSelect (..),
+    AnnIf (..),
+    AnnWith (..),
+    AnnAssert (..),
+    AnnStaticKey (..),
+    AnnAttrPath (..),
+    AnnBinding (..),
+    AnnInherit (..),
+    AnnVarPat (..),
+    AnnSetPat (..),
+    AnnSetPatAs (..),
+    AnnFormal (..),
+  )
+where
 
 import Data.Data (Data)
 import Data.Text (Text)
-import Nix.Lang.Span
+import Data.Text qualified as T
 
 --------------------------------------------------------------------------------
+-- Source locations
 
-data Ann
-  = -- | @assert@
-    AnnAssert
-  | -- | @if@
-    AnnIf
-  | -- | @else@
-    AnnElse
-  | -- | @then@
-    AnnThen
-  | -- | @let@
-    AnnLet
-  | -- | @in@
-    AnnIn
-  | -- | @inherit@
-    AnnInherit
-  | -- | @rec@
-    AnnRec
-  | -- | @with@
-    AnnWith
-  | -- | @{@
-    AnnOpenC
-  | -- | @}@
-    AnnCloseC
-  | -- | @[@
-    AnnOpenS
-  | -- | @]@
-    AnnCloseS
-  | -- | @(@
-    AnnOpenP
-  | -- | @)@
-    AnnCloseP
-  | -- | @=@
-    AnnAssign
-  | -- | @@@
-    AnnAt
-  | -- | @:@
-    AnnColon
-  | -- | @,@
-    AnnComma
-  | -- | @.@
-    AnnDot
-  | -- | @...@
-    AnnEllipsis
-  | -- | @?@
-    AnnQuestion
-  | -- | @;@
-    AnnSemicolon
-  | -- | @++@
-    AnnConcat
-  | -- | @//@
-    AnnUpdate
-  | -- | @!@
-    AnnEx
-  | -- | @+@
-    AnnAdd
-  | -- | @-@
-    AnnSub
-  | -- | @*@
-    AnnMul
-  | -- | @/@
-    AnnDiv
-  | -- | @&&@
-    AnnAnd
-  | -- | @||@
-    AnnOr
-  | -- | @->@
-    AnnImpl
-  | -- | @==@
-    AnnEqual
-  | -- | @!=@
-    AnnNEqual
-  | -- | @>@
-    AnnGT
-  | -- | @>=@
-    AnnGE
-  | -- | @<@
-    AnnLT
-  | -- | @<=@
-    AnnLE
-  | -- | Identifier-like annotation marker.
-    AnnId
-  | -- | Value-like annotation marker.
-    AnnVal
-  | -- | @${@
-    AnnInterpolOpen
-  | -- | @}@ closing an interpolation.
-    AnnInterpolClose
-  | -- | @<@ opening an environment path.
-    AnnEnvPathOpen
-  | -- | @>@ closing an environment path.
-    AnnEnvPathClose
-  | -- | Unary negation token @-@.
-    AnnNeg
-  | -- | @''@
-    AnnDoubleSingleQuotes
-  | -- | @"@
-    AnnDoubleQuote
-  | -- | End-of-file marker.
-    AnnEof
-  deriving (Show, Eq, Enum, Data)
+-- | A position in the source text.
+data SrcLoc = SrcLoc
+  { -- | Offset in characters from the start of the input, starting at 0.
+    locOffset :: !Int,
+    -- | Line number, starting at 1.
+    locLine :: !Int,
+    -- | Column number, starting at 1.
+    locColumn :: !Int
+  }
+  deriving (Show, Eq, Ord, Data)
+
+-- | A half-open range of source text.
+data SrcSpan = SrcSpan
+  { spanStart :: !SrcLoc,
+    spanEnd :: !SrcLoc
+  }
+  deriving (Show, Eq, Ord, Data)
+
+-- | The start of a text.
+startLoc :: SrcLoc
+startLoc = SrcLoc 0 1 1
+
+-- | The location after some text, which starts at the given location.
+advanceLoc :: SrcLoc -> Text -> SrcLoc
+advanceLoc = T.foldl' $ \(SrcLoc o l c) -> \case
+  '\n' -> SrcLoc (o + 1) (l + 1) 1
+  _ -> SrcLoc (o + 1) l (c + 1)
 
 --------------------------------------------------------------------------------
+-- Trivia
 
--- | Source comment as parsed from the input stream.
-data Comment
-  = BlockComment Text
-  | LineComment Text
+-- | The whitespace and comments between two tokens.
+type Trivia = [TriviaItem]
+
+-- | A piece of trivia.
+data TriviaItem
+  = -- | Whitespace that does not break the line (spaces, tabs, carriage
+    -- returns), stored verbatim.
+    Whitespace !Text
+  | -- | A line feed.
+    Newline
+  | -- | The indentation (number of leading spaces) of a line that contains a
+    -- token or a comment, relative to the indentation of the line on which
+    -- the innermost enclosing syntax node starts; in front of the first token
+    -- of a node, that is the node around it. It always directly follows a
+    -- 'Newline'. Blank lines have no 'Indent'.
+    Indent !Int
+  | -- | A line comment: the text after @#@ up to the end of the line.
+    LineComment !Text
+  | -- | A block comment: the text between @/*@ and @*/@.
+    BlockComment !Text
   deriving (Show, Eq, Data)
 
--- | Comments owned by a node.
+-- | Whether a piece of trivia is a comment.
+isComment :: TriviaItem -> Bool
+isComment = \case
+  LineComment _ -> True
+  BlockComment _ -> True
+  _ -> False
+
+-- | Whether some trivia contains a line break.
+hasNewline :: Trivia -> Bool
+hasNewline = any (== Newline)
+
+--------------------------------------------------------------------------------
+-- Tokens
+
+-- | A concrete token in parsed source.
 --
--- 'priorComments' are comments that conceptually appear before the node and
--- should be emitted before the node in an exact printer. 'followingComments'
--- are reserved for later transformations/moves where comments need to travel
--- with a node after it.
-data NodeComments = NodeComments
-  { priorComments :: [Located Comment],
-    followingComments :: [Located Comment]
+-- The token text itself is not stored here: it is determined by the syntax
+-- node owning the token (a keyword, an identifier from the tree, ...).
+data Tok = Tok
+  { -- | Whitespace and comments before the token.
+    tokTrivia :: !Trivia,
+    -- | Where the token was parsed from. Tokens made by edits have no span.
+    tokSpan :: !(Maybe SrcSpan)
   }
   deriving (Show, Eq, Data)
 
--- | Empty comment ownership for nodes that do not currently carry comments.
-emptyComments :: NodeComments
-emptyComments = NodeComments [] []
+-- | A token not coming from any source, preceded by the given trivia.
+freshTok :: Trivia -> Tok
+freshTok trivia = Tok trivia Nothing
 
 --------------------------------------------------------------------------------
-
--- | Relative position used by exact-print-aware annotations.
+-- Node annotations
 --
--- 'DeltaPos' is the compact form used once a token or node no longer needs to
--- remember its original absolute span. It describes how far the next emitted
--- syntax element is from the current printing anchor.
-data DeltaPos = DeltaPos
-  { deltaLine :: Int,
-    deltaColumn :: Int
-  }
-  deriving (Show, Eq, Data)
-
--- | Position model shared by node-local annotations.
+-- One record per syntax node, holding the tokens the node owns directly.
+-- Children are not included: they carry their own annotations.
 --
--- Parsed trees initially use 'AnnSpan'. Later exact-print-oriented passes may
--- rewrite positions to 'AnnDelta' while preserving the same typed annotation
--- payloads and AST shape.
-data AnnPos
-  = AnnSpan SrcSpan
-  | AnnDelta DeltaPos
+-- The tree is always the source of truth: if a node lacks a token it needs
+-- (for example an @or@ keyword after a default was added to a selection), the
+-- exact printer makes one up, and superfluous tokens are ignored.
+
+-- | @x@
+newtype AnnVar = AnnVar {varTok :: Tok}
   deriving (Show, Eq, Data)
 
---------------------------------------------------------------------------------
-
--- | Exact-print metadata for a single concrete syntax token.
-data AnnToken = AnnToken
-  { annToken :: Ann,
-    annTokenPos :: AnnPos
+-- | Literals keep their source text so that spellings such as @1.50@ or
+-- @007@ survive a round trip.
+data AnnLit = AnnLit
+  { litTok :: !Tok,
+    litSource :: !Text
   }
   deriving (Show, Eq, Data)
 
--- | Construct a parser-produced token annotation backed by an absolute span.
-parsedAnnToken :: Ann -> SrcSpan -> AnnToken
-parsedAnnToken tok src = AnnToken tok (AnnSpan src)
-
--- | Construct a token annotation backed by a relative exact-print delta.
-deltaAnnToken :: Ann -> DeltaPos -> AnnToken
-deltaAnnToken tok delta = AnnToken tok (AnnDelta delta)
-
--- | Recover the absolute span when a token still carries parser-originated
--- location data.
-annTokenSrcSpan :: AnnToken -> Maybe SrcSpan
-annTokenSrcSpan AnnToken {annTokenPos = AnnSpan src} = Just src
-annTokenSrcSpan _ = Nothing
-
--- | Recover the relative delta when a token has been normalized for exact
--- printing.
-annTokenDelta :: AnnToken -> Maybe DeltaPos
-annTokenDelta AnnToken {annTokenPos = AnnDelta delta} = Just delta
-annTokenDelta _ = Nothing
-
-setAnnTokenDelta :: DeltaPos -> AnnToken -> AnnToken
-setAnnTokenDelta delta tok = tok {annTokenPos = AnnDelta delta}
-
---------------------------------------------------------------------------------
-
--- | Shared payload reused across many node-local annotation records.
-data AnnCommon = AnnCommon
-  { acComments :: NodeComments,
-    acPos :: AnnPos
+-- | @( e )@
+data AnnPar = AnnPar
+  { parOpen :: !Tok,
+    parClose :: !Tok
   }
   deriving (Show, Eq, Data)
 
-class HasAnnCommon a where
-  getAnnCommon :: a -> AnnCommon
-  setAnnCommon :: AnnCommon -> a -> a
+-- | Delimiters of a string, or of a quoted attribute name: @"@ or @''@.
+data AnnString = AnnString
+  { stringOpen :: !Tok,
+    stringClose :: !Tok
+  }
+  deriving (Show, Eq, Data)
 
--- | Get the owned comments for a typed annotation payload.
-annComments :: (HasAnnCommon a) => a -> NodeComments
-annComments = acComments . getAnnCommon
+-- | A run of literal text in a string or a path, with its source spelling
+-- (escape sequences included).
+data AnnStringLiteral = AnnStringLiteral
+  { stringLiteralTok :: !Tok,
+    stringLiteralSource :: !Text
+  }
+  deriving (Show, Eq, Data)
 
--- | Get the common exact-print position for a typed annotation payload.
-annPos :: (HasAnnCommon a) => a -> AnnPos
-annPos = acPos . getAnnCommon
+-- | @${ e }@
+data AnnInterpol = AnnInterpol
+  { interpolOpen :: !Tok,
+    interpolClose :: !Tok
+  }
+  deriving (Show, Eq, Data)
 
--- | Get the absolute source span when the common position is parser-produced.
-annSrcSpan :: (HasAnnCommon a) => a -> Maybe SrcSpan
-annSrcSpan ann = case annPos ann of
-  AnnSpan l -> Just l
-  AnnDelta _ -> Nothing
+-- | Paths own no tokens besides their parts.
+data AnnPath = AnnPath
+  deriving (Show, Eq, Data)
 
-setAnnSpan :: (HasAnnCommon a) => SrcSpan -> a -> a
-setAnnSpan span' ann = setAnnCommon ((getAnnCommon ann) {acPos = AnnSpan span'}) ann
+-- | @<nixpkgs>@, as a single token.
+newtype AnnEnvPath = AnnEnvPath {envPathTok :: Tok}
+  deriving (Show, Eq, Data)
 
---------------------------------------------------------------------------------
+-- | The colon of a lambda.
+newtype AnnLam = AnnLam {lamColon :: Tok}
+  deriving (Show, Eq, Data)
 
--- | Annotation payload for sets and recursive sets.
+-- | Function application owns no tokens.
+data AnnApp = AnnApp
+  deriving (Show, Eq, Data)
+
+-- | The operator of a binary operation.
+newtype AnnBinApp = AnnBinApp {binOpTok :: Tok}
+  deriving (Show, Eq, Data)
+
+-- | The operator of @!e@ or @-e@.
+newtype AnnUnary = AnnUnary {unaryOpTok :: Tok}
+  deriving (Show, Eq, Data)
+
+-- | @[ ... ]@
+data AnnList = AnnList
+  { listOpen :: !Tok,
+    listClose :: !Tok
+  }
+  deriving (Show, Eq, Data)
+
+-- | @rec { ... }@
 data AnnSet = AnnSet
-  { asCommon :: AnnCommon,
-    asRec :: Maybe AnnToken,
-    asOpenC :: AnnToken,
-    asCloseC :: AnnToken
+  { recTok :: !(Maybe Tok),
+    setOpen :: !Tok,
+    setClose :: !Tok
   }
   deriving (Show, Eq, Data)
 
---------------------------------------------------------------------------------
-
--- | Annotation payload for @let ... in ...@.
-data AnnLetNode = AnnLetNode
-  { alCommon :: AnnCommon,
-    alLet :: AnnToken,
-    alIn :: AnnToken
+-- | @let ... in@
+data AnnLet = AnnLet
+  { letTok :: !Tok,
+    inTok :: !Tok
   }
   deriving (Show, Eq, Data)
 
---------------------------------------------------------------------------------
-
--- | Annotation payload for @if ... then ... else ...@.
-data AnnIfNode = AnnIfNode
-  { aifCommon :: AnnCommon,
-    aifIf :: AnnToken,
-    aifThen :: AnnToken,
-    aifElse :: AnnToken
-  }
+-- | The @?@ of @e ? a.b@.
+newtype AnnHasAttr = AnnHasAttr {hasAttrQuestion :: Tok}
   deriving (Show, Eq, Data)
 
---------------------------------------------------------------------------------
-
--- | Annotation payload for @with ...; ...@.
-data AnnWithNode = AnnWithNode
-  { awCommon :: AnnCommon,
-    awWith :: AnnToken,
-    awSemicolon :: AnnToken
-  }
-  deriving (Show, Eq, Data)
-
---------------------------------------------------------------------------------
-
--- | Annotation payload for @assert ...; ...@.
-data AnnAssertNode = AnnAssertNode
-  { aaCommon :: AnnCommon,
-    aaAssert :: AnnToken,
-    aaSemicolon :: AnnToken
-  }
-  deriving (Show, Eq, Data)
-
---------------------------------------------------------------------------------
-
--- | Annotation payload for selection expressions, including optional @or@.
+-- | The @.@ of @e.a.b@ and the @or@ of an optional default.
 data AnnSelect = AnnSelect
-  { aslCommon :: AnnCommon,
-    aslOr :: Maybe AnnToken
+  { selectDot :: !Tok,
+    selectOr :: !(Maybe Tok)
   }
   deriving (Show, Eq, Data)
 
---------------------------------------------------------------------------------
-
--- | Annotation payload for @a ? b@.
-data AnnHasAttr = AnnHasAttr
-  { ahaCommon :: AnnCommon,
-    ahaQuestion :: AnnToken
+-- | @if ... then ... else@
+data AnnIf = AnnIf
+  { ifTok :: !Tok,
+    thenTok :: !Tok,
+    elseTok :: !Tok
   }
   deriving (Show, Eq, Data)
 
---------------------------------------------------------------------------------
-
--- | Annotation payload for normal bindings like @x = e;@.
-data AnnNormalBinding = AnnNormalBinding
-  { anbCommon :: AnnCommon,
-    anbEqual :: AnnToken,
-    anbSemicolon :: AnnToken
+-- | @with ...;@
+data AnnWith = AnnWith
+  { withTok :: !Tok,
+    withSemicolon :: !Tok
   }
   deriving (Show, Eq, Data)
 
--- | Annotation payload for @inherit ...;@ bindings.
-data AnnInheritBinding = AnnInheritBinding
-  { aibCommon :: AnnCommon,
-    aibInherit :: AnnToken,
-    aibSemicolon :: AnnToken
+-- | @assert ...;@
+data AnnAssert = AnnAssert
+  { assertTok :: !Tok,
+    assertSemicolon :: !Tok
   }
   deriving (Show, Eq, Data)
 
---------------------------------------------------------------------------------
+-- | A plain attribute name.
+newtype AnnStaticKey = AnnStaticKey {staticKeyTok :: Tok}
+  deriving (Show, Eq, Data)
 
--- | Annotation payload for variable patterns like @x:@.
-data AnnVarPat = AnnVarPat
-  { avpCommon :: AnnCommon,
-    avpId :: SrcSpan
+-- | The dots between the keys of an attribute path (one fewer than keys).
+newtype AnnAttrPath = AnnAttrPath {attrPathDots :: [Tok]}
+  deriving (Show, Eq, Data)
+
+-- | @= ... ;@
+data AnnBinding = AnnBinding
+  { bindingEq :: !Tok,
+    bindingSemicolon :: !Tok
   }
   deriving (Show, Eq, Data)
 
--- | Annotation payload for set patterns.
-data AnnSetPatNode = AnnSetPatNode
-  { aspCommon :: AnnCommon,
-    aspOpenC :: AnnToken,
-    aspCloseC :: AnnToken,
-    aspEllipsis :: Maybe AnnToken,
-    aspCommas :: [AnnToken]
+-- | @inherit (...) ... ;@
+data AnnInherit = AnnInherit
+  { inheritTok :: !Tok,
+    -- | Parentheses around the scope, if any.
+    inheritParens :: !(Maybe (Tok, Tok)),
+    inheritSemicolon :: !Tok
   }
   deriving (Show, Eq, Data)
 
+-- | The name of @x: ...@.
+newtype AnnVarPat = AnnVarPat {varPatTok :: Tok}
+  deriving (Show, Eq, Data)
+
+-- | @{ ..., ... }@
+data AnnSetPat = AnnSetPat
+  { setPatOpen :: !Tok,
+    setPatClose :: !Tok,
+    setPatEllipsis :: !(Maybe Tok)
+  }
+  deriving (Show, Eq, Data)
+
+-- | @args\@@ or @\@args@.
 data AnnSetPatAs = AnnSetPatAs
-  { aspaCommon :: AnnCommon,
-    aspaAt :: AnnToken
+  { setPatAsName :: !Tok,
+    setPatAsAt :: !Tok
   }
   deriving (Show, Eq, Data)
 
-data AnnSetPatBinding = AnnSetPatBinding
-  { aspbCommon :: AnnCommon,
-    aspbQuestion :: Maybe AnnToken
-  }
-  deriving (Show, Eq, Data)
-
---------------------------------------------------------------------------------
-
--- | Annotation payload for dotted attribute paths.
-data AnnAttrPath = AnnAttrPath
-  { aapCommon :: AnnCommon,
-    aapDots :: [AnnToken]
+-- | A formal argument of a set pattern: its name, the @?@ before its default,
+-- and the comma following it.
+data AnnFormal = AnnFormal
+  { formalNameTok :: !Tok,
+    formalQuestion :: !(Maybe Tok),
+    formalComma :: !(Maybe Tok)
   }
   deriving (Show, Eq, Data)
 
 --------------------------------------------------------------------------------
+-- Fresh annotations
 
--- | Annotation payload for parenthesized expressions.
-data AnnParNode = AnnParNode
-  { apnCommon :: AnnCommon,
-    apnOpenP :: AnnToken,
-    apnCloseP :: AnnToken
-  }
-  deriving (Show, Eq, Data)
+-- | The annotation of a node made from scratch: fresh tokens without
+-- trivia, and no source spellings. Optional tokens are left out; the exact
+-- printer makes them up where they are needed.
+class FreshAnn a where
+  freshAnn :: a
 
---------------------------------------------------------------------------------
+instance FreshAnn AnnVar where freshAnn = AnnVar (freshTok [])
 
--- | Annotation payload for list expressions.
-data AnnListNode = AnnListNode
-  { alnCommon :: AnnCommon,
-    alnOpenS :: AnnToken,
-    alnCloseS :: AnnToken
-  }
-  deriving (Show, Eq, Data)
+instance FreshAnn AnnLit where freshAnn = AnnLit (freshTok []) ""
 
---------------------------------------------------------------------------------
+instance FreshAnn AnnPar where freshAnn = AnnPar (freshTok []) (freshTok [])
 
--- | Annotation payload for environment paths like @<nixpkgs>@.
-data AnnEnvPathNode = AnnEnvPathNode
-  { aenvCommon :: AnnCommon,
-    aenvOpen :: AnnToken,
-    aenvClose :: AnnToken
-  }
-  deriving (Show, Eq, Data)
+instance FreshAnn AnnString where freshAnn = AnnString (freshTok []) (freshTok [])
 
---------------------------------------------------------------------------------
+instance FreshAnn AnnStringLiteral where freshAnn = AnnStringLiteral (freshTok []) ""
 
--- | Annotation payload for string wrapper nodes.
-newtype AnnStringNode = AnnStringNode
-  { astrCommon :: AnnCommon
-  }
-  deriving (Show, Eq, Data)
+instance FreshAnn AnnInterpol where freshAnn = AnnInterpol (freshTok []) (freshTok [])
 
---------------------------------------------------------------------------------
+instance FreshAnn AnnPath where freshAnn = AnnPath
 
--- | Annotation payload for path wrapper nodes.
-newtype AnnPathNode = AnnPathNode
-  { apathCommon :: AnnCommon
-  }
-  deriving (Show, Eq, Data)
+instance FreshAnn AnnEnvPath where freshAnn = AnnEnvPath (freshTok [])
 
---------------------------------------------------------------------------------
+instance FreshAnn AnnLam where freshAnn = AnnLam (freshTok [])
 
--- | Annotation payload for lambda wrapper nodes.
-data AnnLamNode = AnnLamNode
-  { alamCommon :: AnnCommon,
-    alamColon :: AnnToken
-  }
-  deriving (Show, Eq, Data)
+instance FreshAnn AnnApp where freshAnn = AnnApp
 
---------------------------------------------------------------------------------
+instance FreshAnn AnnBinApp where freshAnn = AnnBinApp (freshTok [])
 
--- | Annotation payload for application wrapper nodes.
-data AnnAppNode = AnnAppNode
-  { aappCommon :: AnnCommon
-  }
-  deriving (Show, Eq, Data)
+instance FreshAnn AnnUnary where freshAnn = AnnUnary (freshTok [])
 
---------------------------------------------------------------------------------
+instance FreshAnn AnnList where freshAnn = AnnList (freshTok []) (freshTok [])
 
--- | Annotation payload for binary operator applications.
-data AnnBinAppNode = AnnBinAppNode
-  { abinCommon :: AnnCommon,
-    abinOperator :: AnnToken
-  }
-  deriving (Show, Eq, Data)
+instance FreshAnn AnnSet where freshAnn = AnnSet Nothing (freshTok []) (freshTok [])
 
---------------------------------------------------------------------------------
+instance FreshAnn AnnLet where freshAnn = AnnLet (freshTok []) (freshTok [])
 
--- | Annotation payload for prefix operator applications.
-data AnnPrefixNode = AnnPrefixNode
-  { apfxCommon :: AnnCommon,
-    apfxToken :: AnnToken
-  }
-  deriving (Show, Eq, Data)
+instance FreshAnn AnnHasAttr where freshAnn = AnnHasAttr (freshTok [])
 
---------------------------------------------------------------------------------
+instance FreshAnn AnnSelect where freshAnn = AnnSelect (freshTok []) Nothing
 
-instance HasAnnCommon AnnCommon where
-  getAnnCommon = id
-  setAnnCommon = const
+instance FreshAnn AnnIf where freshAnn = AnnIf (freshTok []) (freshTok []) (freshTok [])
 
-instance HasAnnCommon AnnSet where
-  getAnnCommon = asCommon
-  setAnnCommon common ann = ann {asCommon = common}
+instance FreshAnn AnnWith where freshAnn = AnnWith (freshTok []) (freshTok [])
 
-instance HasAnnCommon AnnLetNode where
-  getAnnCommon = alCommon
-  setAnnCommon common ann = ann {alCommon = common}
+instance FreshAnn AnnAssert where freshAnn = AnnAssert (freshTok []) (freshTok [])
 
-instance HasAnnCommon AnnIfNode where
-  getAnnCommon = aifCommon
-  setAnnCommon common ann = ann {aifCommon = common}
+instance FreshAnn AnnStaticKey where freshAnn = AnnStaticKey (freshTok [])
 
-instance HasAnnCommon AnnWithNode where
-  getAnnCommon = awCommon
-  setAnnCommon common ann = ann {awCommon = common}
+instance FreshAnn AnnAttrPath where freshAnn = AnnAttrPath []
 
-instance HasAnnCommon AnnAssertNode where
-  getAnnCommon = aaCommon
-  setAnnCommon common ann = ann {aaCommon = common}
+instance FreshAnn AnnBinding where freshAnn = AnnBinding (freshTok []) (freshTok [])
 
-instance HasAnnCommon AnnSelect where
-  getAnnCommon = aslCommon
-  setAnnCommon common ann = ann {aslCommon = common}
+instance FreshAnn AnnInherit where freshAnn = AnnInherit (freshTok []) Nothing (freshTok [])
 
-instance HasAnnCommon AnnHasAttr where
-  getAnnCommon = ahaCommon
-  setAnnCommon common ann = ann {ahaCommon = common}
+instance FreshAnn AnnVarPat where freshAnn = AnnVarPat (freshTok [])
 
-instance HasAnnCommon AnnNormalBinding where
-  getAnnCommon = anbCommon
-  setAnnCommon common ann = ann {anbCommon = common}
+instance FreshAnn AnnSetPat where freshAnn = AnnSetPat (freshTok []) (freshTok []) Nothing
 
-instance HasAnnCommon AnnInheritBinding where
-  getAnnCommon = aibCommon
-  setAnnCommon common ann = ann {aibCommon = common}
+instance FreshAnn AnnSetPatAs where freshAnn = AnnSetPatAs (freshTok []) (freshTok [])
 
-instance HasAnnCommon AnnVarPat where
-  getAnnCommon = avpCommon
-  setAnnCommon common ann = ann {avpCommon = common}
-
-instance HasAnnCommon AnnSetPatNode where
-  getAnnCommon = aspCommon
-  setAnnCommon common ann = ann {aspCommon = common}
-
-instance HasAnnCommon AnnSetPatAs where
-  getAnnCommon = aspaCommon
-  setAnnCommon common ann = ann {aspaCommon = common}
-
-instance HasAnnCommon AnnSetPatBinding where
-  getAnnCommon = aspbCommon
-  setAnnCommon common ann = ann {aspbCommon = common}
-
-instance HasAnnCommon AnnAttrPath where
-  getAnnCommon = aapCommon
-  setAnnCommon common ann = ann {aapCommon = common}
-
-instance HasAnnCommon AnnParNode where
-  getAnnCommon = apnCommon
-  setAnnCommon common ann = ann {apnCommon = common}
-
-instance HasAnnCommon AnnListNode where
-  getAnnCommon = alnCommon
-  setAnnCommon common ann = ann {alnCommon = common}
-
-instance HasAnnCommon AnnEnvPathNode where
-  getAnnCommon = aenvCommon
-  setAnnCommon common ann = ann {aenvCommon = common}
-
-instance HasAnnCommon AnnStringNode where
-  getAnnCommon = astrCommon
-  setAnnCommon common ann = ann {astrCommon = common}
-
-instance HasAnnCommon AnnPathNode where
-  getAnnCommon = apathCommon
-  setAnnCommon common ann = ann {apathCommon = common}
-
-instance HasAnnCommon AnnLamNode where
-  getAnnCommon = alamCommon
-  setAnnCommon common ann = ann {alamCommon = common}
-
-instance HasAnnCommon AnnAppNode where
-  getAnnCommon = aappCommon
-  setAnnCommon common ann = ann {aappCommon = common}
-
-instance HasAnnCommon AnnBinAppNode where
-  getAnnCommon = abinCommon
-  setAnnCommon common ann = ann {abinCommon = common}
-
-instance HasAnnCommon AnnPrefixNode where
-  getAnnCommon = apfxCommon
-  setAnnCommon common ann = ann {apfxCommon = common}
+instance FreshAnn AnnFormal where freshAnn = AnnFormal (freshTok []) Nothing Nothing

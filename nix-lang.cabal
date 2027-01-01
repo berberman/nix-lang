@@ -1,12 +1,12 @@
 cabal-version:      3.0
 name:               nix-lang
-version:            0.1.0.0
-synopsis:           Parser and printers for the Nix language
+version:            0.2.0.0
+synopsis:           Parse, edit and print Nix code
 description:
-  nix-lang provides a parser, exact printer, canonical RFC 166-oriented
-  formatter, and editable Trees that Grow style AST for the Nix language.
-  It supports lossless round-tripping for parsed syntax while also offering
-  a fresh syntax tree and formatter for generated Nix expressions.
+  nix-lang parses Nix code, prints parsed code back byte for byte, edits it
+  while keeping its layout and comments, and formats built or parsed code in
+  a layout that approximates nixfmt (RFC 166). Quasiquoters check Nix code in
+  Haskell source at compile time.
 
 category:           Nix
 license:            BSD-3-Clause
@@ -23,89 +23,47 @@ extra-doc-files:
   README.md
 
 extra-source-files:
-  test/fixtures/nixfmt/correct/*.nix
-  test/fixtures/nixfmt/diff/comment/*.nix
-  test/fixtures/nixfmt/diff/inherit_comment/*.nix
-  test/fixtures/nixfmt/diff/leading_blank/*.nix
-  test/fixtures/nixfmt/diff/string/*.nix
-  test/fixtures/nixfmt/diff/string_interpol/*.nix
-  test/fixtures/nixfmt/diff/strip_space/*.nix
-  test/fixtures/nixfmt/invalid/*.nix
   test/sample.nix
 
 common common-attrs
   build-depends:      base ^>=4.20
-  default-language:   Haskell2010
+  default-language:   GHC2021
+  default-extensions:
+    LambdaCase
+    OverloadedStrings
+    TypeFamilies
+
   ghc-options:
     -Wall -Wcompat -Widentities -Wincomplete-uni-patterns
-    -Wincomplete-record-updates
-
-  if impl(ghc >=8.0)
-    ghc-options: -Wredundant-constraints
-
-  if impl(ghc >=8.2)
-    ghc-options: -fhide-source-paths
-
-  default-extensions:
-    BangPatterns
-    ConstraintKinds
-    DataKinds
-    DeriveAnyClass
-    DeriveFunctor
-    DeriveGeneric
-    DerivingStrategies
-    DerivingVia
-    FlexibleContexts
-    FlexibleInstances
-    FunctionalDependencies
-    KindSignatures
-    LambdaCase
-    NoStarIsType
-    OverloadedStrings
-    RecordWildCards
-    ScopedTypeVariables
-    TupleSections
-    TypeApplications
-    TypeFamilies
-    TypeOperators
-    ViewPatterns
+    -Wincomplete-record-updates -Wredundant-constraints
+    -Wunused-packages
 
 library
   import:          common-attrs
   build-depends:
-    , containers          ^>=0.7
+    , containers          >=0.6    && <0.8
     , megaparsec          ^>=9.7.0
+    , microlens           >=0.4.14 && <0.6
     , mtl                 ^>=2.3.1
     , parser-combinators  ^>=1.3.1
     , prettyprinter       ^>=1.7.1
-    , syb                 >=0.7.2   && <0.7.5
-    , template-haskell    ^>=2.22.0
+    , template-haskell    >=2.22   && <2.24
     , text                ^>=2.1.3
 
   exposed-modules:
     Nix.Lang.Annotation
     Nix.Lang.Edit
     Nix.Lang.ExactPrint
-    Nix.Lang.ExactPrint.Operations
-    Nix.Lang.ExactPrint.Prepare.Parse
-    Nix.Lang.ExactPrint.Prepare.Rebuild
-    Nix.Lang.ExactPrint.Prepare.Reflow
-    Nix.Lang.ExactPrint.Prepare.Repair
-    Nix.Lang.ExactPrint.Prepare.Types
-    Nix.Lang.ExactPrint.Prepare.Utils
-    Nix.Lang.Lexer.Text
-    Nix.Lang.Outputable
     Nix.Lang.Parser
-    Nix.Lang.QQ.Parsed
+    Nix.Lang.QQ
     Nix.Lang.RFCPrint
-    Nix.Lang.RFCPrint.LayoutHints
-    Nix.Lang.Span
+    Nix.Lang.TextEdit
     Nix.Lang.Types
     Nix.Lang.Types.Ps
     Nix.Lang.Types.Syn
-    Nix.Lang.Utils
 
-  other-modules:   Nix.Lang.Edit.Internal.TH
+  other-modules:   Nix.Lang.Lexer
+
   hs-source-dirs:  src
 
 test-suite nix-lang-test
@@ -114,19 +72,23 @@ test-suite nix-lang-test
   build-depends:
     , directory    ^>=1.3.8
     , filepath     ^>=1.5.4
-    , megaparsec
+    , microlens
     , nix-lang
+    , prettyprinter
     , process
     , tasty
     , tasty-hunit
     , text
 
   other-modules:
-    Edit
-    ExactPrint
-    Parser
-    RFCPrint
-    Utils
+    CodeActionSpec
+    EditSpec
+    ExactPrintSpec
+    ParserSpec
+    QQSpec
+    RFCPrintSpec
+    TextEditSpec
+    Util
 
   hs-source-dirs: test
   main-is:        Spec.hs

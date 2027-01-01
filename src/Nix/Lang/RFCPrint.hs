@@ -1,552 +1,660 @@
-{-# LANGUAGE EmptyCase #-}
-
--- | RFC 166-oriented formatter for fresh syntax trees.
+-- | A formatter that approximates
+-- <https://github.com/NixOS/rfcs/blob/master/rfcs/0166-nix-formatting.md RFC 166>
+-- (the style of @nixfmt@). It is not a replacement for nixfmt: see the
+-- limitations below.
 --
--- This formatter is for fresh syntax trees: values you constructed yourself,
--- lowered from another representation, or otherwise do not want to exact-print.
+-- 'formatExpr' lays out syntax built by hand ("Nix.Lang.Types.Syn"):
 --
--- In other words, this is the “choose a clean layout” renderer, not the
--- “preserve the original file exactly” renderer. For the latter, use
--- 'Nix.Lang.ExactPrint'. If you want this formatter to inherit some layout intent
--- from parsed source, use 'Nix.Lang.RFCPrint.LayoutHints'.
+-- > import Nix.Lang.RFCPrint (formatExpr)
+-- > import Nix.Lang.Types.Syn
+-- >
+-- > formatExpr (mkSet [mkBinding "a" (mkInt 1), mkBinding "b" (mkList [mkInt 1, mkInt 2])])
+-- > -- "{\n  a = 1;\n  b = [\n    1\n    2\n  ];\n}"
 --
--- Example:
+-- 'reformat' lays out parsed source the same way, but keeps its comments,
+-- the blank lines between bindings and list elements, the spelling of
+-- literals and strings, and whether lists, sets, @let@s and argument sets
+-- were written on a single line (if they still fit). To print parsed source
+-- as it was written, use "Nix.Lang.ExactPrint" instead.
 --
--- @
--- import Nix.Lang.RFCPrint (formatExpr)
--- import Nix.Lang.Types.Syn (mkApp, mkVar)
+-- Both keep the code as it is, but only part of the standard is implemented.
+-- Among the differences from nixfmt: an application is never broken
+-- between its arguments, so a long one can run past 100 columns, and the
+-- arguments that span several lines stay on the line of the function,
+-- where nixfmt puts each argument on a line of its own; parsed indented
+-- strings are not re-indented. On code that nixfmt has formatted,
+-- 'reformat' mostly gives it back unchanged; on other code, its output often
+-- differs from nixfmt's, and reformatting it again can change it.
 --
--- doc = formatExpr (mkApp (mkVar "f") (mkVar "x"))
--- @
+-- Names are printed as they are: a variable or an argument named @a b@
+-- gives code that does not parse ('Nix.Lang.Edit.fromSyn' checks for this).
 module Nix.Lang.RFCPrint
   ( formatExpr,
-    formatExprWithHints,
+    formatFile,
     formatDoc,
-    formatDocWithHints,
+    reformat,
+    reformatExpr,
   )
 where
 
+import Data.List (intersperse)
+import Data.List.NonEmpty (NonEmpty (..))
+import Data.List.NonEmpty qualified as NE
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
-import qualified Data.Text as T
-import Nix.Lang.Lexer.Text (escapeIndentedText, escapedChars)
-import Nix.Lang.RFCPrint.LayoutHints
+import Data.Text qualified as T
+import Nix.Lang.Annotation
+import Lens.Micro ((&), (.~), (^.))
+import Nix.Lang.ExactPrint (ExactPrint, leadingTrivia, sourceSpan)
+import Nix.Lang.Lexer
 import Nix.Lang.Types
-import Nix.Lang.Types.Syn
-import Nix.Lang.Utils (showBinOP)
-import Prettyprinter
+import Nix.Lang.Types.Ps (Binding, Expr, File (..), Formal, FuncPat, Ps)
+import Nix.Lang.Types.Syn qualified as Syn
+import Prettyprinter (Doc, LayoutOptions (..), PageWidth (..), Pretty (..), flatAlt, group, hardline, hsep, indent, layoutPretty, line, nest, nesting, parens, punctuate, vsep, (<+>))
 import Prettyprinter.Render.Text (renderStrict)
 
-newtype FormatEnv = FormatEnv
-  { feLayoutHints :: LayoutHints
-  }
+-- | Format a syntax tree. Attribute names are quoted where they need to be,
+-- and strings are escaped; other names are printed as they are.
+formatExpr :: Syn.Expr -> Text
+formatExpr = render . formatDoc
 
-rootPath :: NodePath
-rootPath = []
+-- | Format a syntax tree as the contents of a file: the given comment lines
+-- (each after @# @), then the expression, and a final line break, which
+-- nixfmt expects.
+--
+-- > formatFile ["Generated, do not edit."] (mkSet [])
+-- > -- "# Generated, do not edit.\n{ }\n"
+formatFile :: [Text] -> Syn.Expr -> Text
+formatFile comments e = foldMap (\l -> T.stripEnd ("# " <> l) <> "\n") (concatMap (T.splitOn "\n") comments) <> formatExpr e <> "\n"
 
-childPath :: NodePath -> Int -> NodePath
-childPath = childNodePath
+-- | Format a syntax tree as a 'Doc', to be embedded in a larger document.
+formatDoc :: Syn.Expr -> Doc ann
+formatDoc = expr . reannotate (\_ _ -> freshAnn)
 
-chooseLayout :: FormatEnv -> NodePath -> ContainerLayout -> ContainerLayout
-chooseLayout env path defaultLayout =
-  maybe defaultLayout resolve (lookupLayoutHint path (feLayoutHints env))
+-- | Reformat a parsed file, keeping its comments. The result ends with a
+-- newline.
+reformat :: File -> Text
+reformat (File e trailing) = render (root e <> fileEnd) <> "\n"
   where
-    resolve layoutHint = maybe defaultLayout id (lhContainerLayout layoutHint)
+    (sameLine, rest) = splitTrivia True trailing
+    fileEnd = trailingComments sameLine <> rows rest
 
-lookupTrivia :: FormatEnv -> NodePath -> ([CanonicalTrivia], [CanonicalTrivia])
-lookupTrivia env path =
-  case lookupLayoutHint path (feLayoutHints env) of
-    Just hint -> (lhPriorTrivia hint, lhFollowingTrivia hint)
-    Nothing -> ([], [])
+-- | Reformat a parsed expression, keeping its comments.
+reformatExpr :: Expr -> Text
+reformatExpr = render . root
 
-formatInterpolation :: FormatEnv -> NodePath -> Expr -> Doc ann
-formatInterpolation env path expr = "${" <> formatTop env path expr <> "}"
+render :: Doc ann -> Text
+render = renderStrict . layoutPretty (LayoutOptions (AvailablePerLine 100 1))
 
-forceMultilineEnv :: FormatEnv -> NodePath -> FormatEnv
-forceMultilineEnv env path = env {feLayoutHints = forceMultilineHint path (feLayoutHints env)}
-
-formatExpr :: Expr -> Text
-formatExpr = formatExprWithHints emptyLayoutHints
-
-formatExprWithHints :: LayoutHints -> Expr -> Text
-formatExprWithHints hints = renderStrict . layoutPretty defaultLayoutOptions . formatDocWithHints hints
-
-formatDoc :: Expr -> Doc ann
-formatDoc = formatDocWithHints emptyLayoutHints
-
-formatDocWithHints :: LayoutHints -> Expr -> Doc ann
-formatDocWithHints hints expr =
-  let env = FormatEnv hints
-   in formatTop env rootPath expr
-
-formatTop :: FormatEnv -> NodePath -> Expr -> Doc ann
-formatTop env path expr =
-  let (priorTrivia, followingTrivia) = lookupTrivia env path
-   in applyTrivia priorTrivia (formatNode env path expr) followingTrivia
-
-data Assoc
-  = AssocLeft
-  | AssocRight
-  | AssocNone
-  deriving (Eq)
-
-precLowest, precImpl, precOr, precAnd, precEq, precCmp, precUpdate, precNot, precAdd, precMul, precConcat, precHasAttr, precNeg, precApp, precSelect, precAtom :: Int
-precLowest = 0
-precImpl = 1
-precOr = 2
-precAnd = 3
-precEq = 4
-precCmp = 5
-precUpdate = 6
-precNot = 7
-precAdd = 8
-precMul = 9
-precConcat = 10
-precHasAttr = 11
-precNeg = 12
-precApp = 13
-precSelect = 14
-precAtom = 15
-
-exprPrec :: Expr -> Int
-exprPrec = \case
-  NixVar {} -> precAtom
-  NixLit {} -> precAtom
-  NixPar {} -> precAtom
-  NixString {} -> precAtom
-  NixPath {} -> precAtom
-  NixEnvPath {} -> precAtom
-  NixSelect _ _ _ (Just _) -> precLowest
-  NixSelect {} -> precSelect
-  NixApp {} -> precApp
-  NixNegApp {} -> precNeg
-  NixHasAttr {} -> precHasAttr
-  NixBinApp _ op _ _ -> opPrec op
-  NixNotApp {} -> precNot
-  NixList {} -> precAtom
-  NixSet {} -> precAtom
-  NixLet {} -> precLowest
-  NixIf {} -> precLowest
-  NixWith {} -> precLowest
-  NixAssert {} -> precLowest
-  NixLam {} -> precLowest
-
-opPrec :: BinaryOp -> Int
-opPrec = \case
-  OpConcat -> precConcat
-  OpMul -> precMul
-  OpDiv -> precMul
-  OpAdd -> precAdd
-  OpSub -> precAdd
-  OpUpdate -> precUpdate
-  OpLT -> precCmp
-  OpLE -> precCmp
-  OpGT -> precCmp
-  OpGE -> precCmp
-  OpEq -> precEq
-  OpNEq -> precEq
-  OpAnd -> precAnd
-  OpOr -> precOr
-  OpImpl -> precImpl
-
-opAssoc :: BinaryOp -> Assoc
-opAssoc = \case
-  OpConcat -> AssocRight
-  OpUpdate -> AssocRight
-  OpImpl -> AssocRight
-  OpEq -> AssocNone
-  OpNEq -> AssocNone
-  _ -> AssocLeft
-
-formatChild :: FormatEnv -> NodePath -> Int -> Bool -> Expr -> Doc ann
-formatChild env path parentPrec allowSamePrecedence expr =
-  parenthesize (childPrecedence < parentPrec || (childPrecedence == parentPrec && not allowSamePrecedence)) (formatNode env path expr)
+root :: Expr -> Doc ann
+root e = foldr leadingLine (expr (e & leadingTrivia .~ [])) (dropWhile isBlankRow ls)
   where
-    childPrecedence = exprPrec expr
+    (_, ls) = splitTrivia False (e ^. leadingTrivia)
+    leadingLine BlankRow d = hardline <> d
+    leadingLine (Row c) d = c <> hardline <> d
 
-formatPrefixChild :: FormatEnv -> NodePath -> Int -> Expr -> Doc ann
-formatPrefixChild env path parentPrec expr =
-  parenthesize (childPrec <= parentPrec) (formatNode env path expr)
-  where
-    childPrec = exprPrec expr
+--------------------------------------------------------------------------------
+-- Precedence
 
-formatBinaryLeftChild :: FormatEnv -> NodePath -> BinaryOp -> Expr -> Doc ann
-formatBinaryLeftChild env path op =
-  formatChild env path (opPrec op) (opAssoc op == AssocLeft)
-
-formatBinaryRightChild :: FormatEnv -> NodePath -> BinaryOp -> Expr -> Doc ann
-formatBinaryRightChild env path op =
-  formatChild env path (opPrec op) (opAssoc op == AssocRight)
-
-formatNode :: FormatEnv -> NodePath -> Expr -> Doc ann
-formatNode env path = \case
-  NixVar _ name -> pretty name
-  NixLit _ lit -> formatLit lit
-  NixPar _ expr -> parens (formatTop env (childPath path 0) expr)
-  NixString _ str -> formatString env path str
-  NixPath _ p -> formatPath env path p
-  NixEnvPath _ p -> "<" <> pretty p <> ">"
-  NixLam _ pat@(NixVarPat _ _) expr -> group $ hang 2 (formatFuncPat env (childPath path 0) pat <> ":" <+> formatTop env (childPath path 1) expr)
-  NixLam _ pat expr ->
-    case chooseLayout env path (defaultLambdaLayout pat) of
-      PreferInline -> group $ hang 2 (formatFuncPat env (childPath path 0) pat <> ":" <+> formatTop env (childPath path 1) expr)
-      PreferMultiline -> formatFuncPat env (childPath path 0) pat <> ":" <> hardline <> formatTop env (childPath path 1) expr
-  app@NixApp {} -> formatApp env path app
-  NixBinApp _ op lhs rhs ->
-    group $ hang 2 (formatBinaryLeftChild env (childPath path 0) op lhs <+> pretty (showBinOP op) <+> formatBinaryRightChild env (childPath path 1) op rhs)
-  NixNotApp _ expr -> "!" <> formatPrefixChild env (childPath path 0) precNot expr
-  NixNegApp _ expr -> "-" <> formatPrefixChild env (childPath path 0) precNeg expr
-  NixList _ xs -> formatBracketed env path "[" "]" (zipWith (formatTop env . childPath path) [0 ..] xs)
-  NixSet _ recFlag bindings -> formatSet env path recFlag bindings
-  NixLet _ bindings expr -> formatLet env path bindings expr
-  NixHasAttr _ expr attrPath -> formatPrefixChild env (childPath path 0) precHasAttr expr <+> "?" <+> formatAttrPath env (childPath path 1) attrPath
-  NixSelect _ expr attrPath mDefault ->
-    formatPrefixChild env (childPath path 0) precSelect expr <> "." <> formatAttrPath env (childPath path 1) attrPath <> maybe mempty (formatSelectDefault env (childPath path 2)) mDefault
-  NixIf _ cond t f -> formatIf env path cond t f
-  NixWith _ scope expr ->
-    case wantsForcedMultiline expr of
-      True ->
-        vsep
-          [ "with" <+> formatTop env (childPath path 0) scope <> ";",
-            formatForcedMultiline env (childPath path 1) expr
-          ]
-      False -> group $ "with" <+> formatTop env (childPath path 0) scope <> ";" <+> formatTop env (childPath path 1) expr
-  NixAssert _ assertion expr ->
-    "assert "
-      <> formatTop env (childPath path 0) assertion
-      <> ";"
-      <> hardline
-      <> formatTop env (childPath path 1) expr
-
-formatLit :: Lit -> Doc ann
-formatLit = \case
-  NixUri _ uri -> pretty uri
-  NixInteger _ int -> pretty int
-  NixFloat _ float -> pretty float
-  NixBoolean _ bool -> if bool then "true" else "false"
-  NixNull _ -> "null"
-
-formatString :: FormatEnv -> NodePath -> NString -> Doc ann
-formatString env path = \case
-  NixDoubleQuotesString _ parts -> dquotes $ mconcat (zipWith (formatDoubleQuotedPart env . childPath path) [0 ..] parts)
-  NixDoubleSingleQuotesString _ parts -> "''" <> mconcat (zipWith (formatIndentedPart env . childPath path) [0 ..] parts) <> "''"
-
-formatDoubleQuotedPart :: FormatEnv -> NodePath -> StringPart -> Doc ann
-formatDoubleQuotedPart env path = \case
-  NixStringLiteral _ text -> pretty (escapeDoubleQuoted text)
-  NixStringInterpol _ expr -> formatInterpolation env path expr
-
-formatIndentedPart :: FormatEnv -> NodePath -> StringPart -> Doc ann
-formatIndentedPart env path = \case
-  NixStringLiteral _ text -> pretty (escapeIndentedText text)
-  NixStringInterpol _ expr -> formatInterpolation env path expr
-
-formatPath :: FormatEnv -> NodePath -> Path -> Doc ann
-formatPath env path = \case
-  NixLiteralPath _ literalPath -> pretty literalPath
-  NixInterpolPath _ parts -> mconcat (zipWith (formatPathPart env . childPath path) [0 ..] parts)
-
-formatPathPart :: FormatEnv -> NodePath -> StringPart -> Doc ann
-formatPathPart env path = \case
-  NixStringLiteral _ text -> pretty text
-  NixStringInterpol _ expr -> formatInterpolation env path expr
-
-formatAttrKey :: FormatEnv -> NodePath -> AttrKey -> Doc ann
-formatAttrKey env path = \case
-  NixStaticAttrKey _ name -> pretty name
-  NixDynamicStringAttrKey _ parts -> dquotes $ mconcat (zipWith (formatDoubleQuotedPart env . childPath path) [0 ..] parts)
-  NixDynamicInterpolAttrKey _ expr -> formatInterpolation env path expr
-
-formatAttrPath :: FormatEnv -> NodePath -> AttrPath -> Doc ann
-formatAttrPath env path (NixAttrPath _ keys) =
-  let (prior, following) = lookupTrivia env path
-      (_, prior') = splitLeadingBlankLine prior
-      body = hcat $ punctuate "." (zipWith (formatAttrKey env . childPath path) [0 ..] keys)
-   in applyTrivia prior' body following
-
-formatBinding :: FormatEnv -> NodePath -> Binding -> Doc ann
-formatBinding env path binding =
-  case binding of
-    NixNormalBinding _ attrPath expr ->
-      case wantsBindingValueMultiline expr of
-        True ->
-          formatAttrPath env (childPath path 0) attrPath
-            <+> "="
-            <> hardline
-            <> indent 2 (formatForcedMultiline env (childPath path 1) expr)
-            <> ";"
-        False -> formatAttrPath env (childPath path 0) attrPath <+> "=" <+> formatTop env (childPath path 1) expr <> ";"
-    NixInheritBinding _ mScope names ->
-      let (prior, following) = lookupTrivia env path
-          scopeDoc = maybe mempty (\scope -> " (" <> formatInheritScope env (childPath path 0) scope <> ")") mScope
-          keyDocs = zipWith (formatAttrKey env . childPath path) [0 ..] names
-          namesDoc = case names of
-            [] -> mempty
-            _ -> " " <> fillSep keyDocs
-          multiline =
-            vsep
-              [ "inherit" <> scopeDoc,
-                indent 2 (vsep keyDocs),
-                indent 2 ";"
-              ]
-          body = if length names >= 4 then multiline else group ("inherit" <> scopeDoc <> namesDoc <> ";")
-       in applyTrivia prior body following
-
-formatFuncPat :: FormatEnv -> NodePath -> FuncPat -> Doc ann
-formatFuncPat env path = \case
-  NixVarPat _ name -> pretty name
-  NixSetPat _ ellipses mAs bindings ->
-    case fmap nspaLocation mAs of
-      Just NixSetPatAsLeading -> formatSetPatAsLeading <> formatSetPatParams
-      Just NixSetPatAsTrailing -> formatSetPatParams <> formatSetPatAsTrailing
-      Nothing -> formatSetPatParams
-    where
-      formatSetPatAsLeading = maybe mempty formatSetPatAs mAs
-      formatSetPatAsTrailing = maybe mempty formatSetPatAs mAs
-      entries = zipWith (formatSetPatBinding env . childPath path) [0 ..] bindings <> ["..." | ellipses == NixSetPatIsEllipses]
-      formatSetPatParams =
-        case chooseLayout env path (defaultSetPatLayout ellipses bindings) of
-          PreferInline ->
-            case (ellipses, bindings) of
-              (NixSetPatNotEllipses, []) -> "{ }"
-              (NixSetPatIsEllipses, []) -> "{ ... }"
-              _ -> encloseSep "{ " " }" ", " entries
-          PreferMultiline -> case entries of
-            [] -> "{ }"
-            _ ->
-              let bodyEntries = fmap (<> ",") (zipWith const entries bindings)
-                  ellipsisEntry = ["..." | ellipses == NixSetPatIsEllipses]
-               in vsep (["{"] <> fmap indentEntry (bodyEntries <> ellipsisEntry) <> ["}"])
-      indentEntry = indent 2
-
-formatSetPatAs :: SetPatAs -> Doc ann
-formatSetPatAs NixSetPatAs {..} = case nspaLocation of
-  NixSetPatAsLeading -> pretty nspaVar <> "@"
-  NixSetPatAsTrailing -> "@" <> pretty nspaVar
-
-formatSetPatBinding :: FormatEnv -> NodePath -> SetPatBinding -> Doc ann
-formatSetPatBinding env path NixSetPatBinding {..} = pretty nspbVar <> maybe mempty ((" ? " <>) . formatTop env (childPath path 0)) nspbDefault
-
-defaultLambdaLayout :: FuncPat -> ContainerLayout
-defaultLambdaLayout = \case
-  NixVarPat {} -> PreferInline
-  NixSetPat _ ellipses _ bindings -> defaultSetPatLayout ellipses bindings
-
-defaultSetPatLayout :: NixSetPatEllipses -> [SetPatBinding] -> ContainerLayout
-defaultSetPatLayout ellipses bindings =
-  case (ellipses, bindings) of
-    (NixSetPatNotEllipses, []) -> PreferInline
-    (NixSetPatIsEllipses, []) -> PreferInline
-    _ -> PreferMultiline
-
-formatSet :: FormatEnv -> NodePath -> NixSetIsRecursive -> [Binding] -> Doc ann
-formatSet env path recFlag bindings =
-  case bindings of
-    [] -> case recFlag of
-      NixSetRecursive -> "rec { }"
-      NixSetNonRecursive -> "{ }"
-    _ -> case chooseLayout env path PreferMultiline of
-      PreferInline -> single
-      PreferMultiline -> multi
-  where
-    prefix = case recFlag of
-      NixSetRecursive -> "rec "
-      NixSetNonRecursive -> mempty
-    single = prefix <> "{ " <> hsep (zipWith (formatBinding env . childPath path) [0 ..] bindings) <+> "}"
-    multi =
-      let bindingDocs = zipWith (formatBinding env . childPath path) [0 ..] bindings
-          renderedBindings = intercalateBindingDocs bindingDocs
-          openGap = if firstBindingHasLeadingBlankLine then [mempty] else []
-       in vsep ([prefix <> "{"] <> openGap <> renderedBindings <> ["}"])
-
-    firstBindingHasLeadingBlankLine =
-      case bindings of
-        firstBinding : _ -> bindingLeadingBlankLine env (childPath path 0) firstBinding
-        [] -> False
-
-    intercalateBindingDocs [] = []
-    intercalateBindingDocs [doc] = [indent 2 doc]
-    intercalateBindingDocs (doc : rest) = indent 2 doc : concatMap addBindingGap (zip [1 :: Int ..] rest)
-
-    addBindingGap (i, doc)
-      | bindingLeadingBlankLine env (childPath path i) (bindings !! i) = [mempty, indent 2 doc]
-      | otherwise = [indent 2 doc]
-
-formatLet :: FormatEnv -> NodePath -> [Binding] -> Expr -> Doc ann
-formatLet env path bindings expr =
-  case bindings of
-    [] -> vsep ["let", "in", formatTop env (childPath path 0) expr]
-    _ -> case chooseLayout env path PreferMultiline of
-      PreferInline -> single
-      PreferMultiline -> multi
-  where
-    single = "let" <+> hsep (zipWith (formatBinding env . childPath path) [0 ..] bindings) <+> "in" <+> formatTop env (childPath path (length bindings)) expr
-    multi = vsep ["let", indent 2 (vsep (zipWith (formatBinding env . childPath path) [0 ..] bindings)), "in", formatTop env (childPath path (length bindings)) expr]
-
-formatInheritScope :: FormatEnv -> NodePath -> Expr -> Doc ann
-formatInheritScope env path = formatTop env path
-
-formatApp :: FormatEnv -> NodePath -> Expr -> Doc ann
-formatApp env path expr =
-  case collectAppChain expr of
-    [] -> mempty
-    f : args ->
-      let headDoc = formatAppHead env (childPath path 0) f
-          argDocs = zipWith (formatAppArg env . childPath path) [1 ..] args
-       in if any wantsForcedMultiline args
-            then foldl (<+>) headDoc argDocs
-            else group $ hang 2 (headDoc <+> hsep argDocs)
-
-collectAppChain :: Expr -> [Expr]
-collectAppChain = go []
-  where
-    go acc = \case
-      NixApp _ f x -> go (x : acc) f
-      other -> other : acc
-
-formatAppHead :: FormatEnv -> NodePath -> Expr -> Doc ann
-formatAppHead env path expr = formatChild env path precApp True expr
-
-formatAppArg :: FormatEnv -> NodePath -> Expr -> Doc ann
-formatAppArg env path expr =
-  case wantsForcedMultiline expr of
-    True -> parenthesizeForcedAppArg expr (formatForcedMultiline env path expr)
-    False -> formatChild env path precApp False expr
-
-parenthesizeForcedAppArg :: Expr -> Doc ann -> Doc ann
-parenthesizeForcedAppArg expr doc
-  | exprPrec expr <= precApp = vsep ["(", indent 2 doc, ")"]
-  | otherwise = doc
-
-formatForcedMultiline :: FormatEnv -> NodePath -> Expr -> Doc ann
-formatForcedMultiline env path expr =
-  case expr of
-    NixSet _ recFlag bindings -> formatSet (forceMultilineEnv env path) path recFlag bindings
-    NixLet _ bindings body -> formatLet (forceMultilineEnv env path) path bindings body
-    _ -> formatTop env path expr
-
-wantsForcedMultiline :: Expr -> Bool
-wantsForcedMultiline = \case
-  NixSet _ _ bindings -> not (null bindings)
-  NixLet _ bindings _ -> not (null bindings)
-  _ -> False
-
-wantsBindingValueMultiline :: Expr -> Bool
-wantsBindingValueMultiline = \case
-  NixLet _ bindings _ -> not (null bindings)
-  _ -> False
-
-formatBracketed :: FormatEnv -> NodePath -> Doc ann -> Doc ann -> [Doc ann] -> Doc ann
-formatBracketed env path open close docs =
-  case docs of
-    [] -> open <+> close
-    _ -> case chooseLayout env path PreferMultiline of
-      PreferInline -> single
-      PreferMultiline -> multi
-  where
-    single = open <+> hsep docs <+> close
-    multi = vsep [open, indent 2 (vsep docs), close]
-
-formatSelectDefault :: FormatEnv -> NodePath -> Expr -> Doc ann
-formatSelectDefault env path expr = " or " <> parenthesize (needsKeywordParens expr) (formatTop env path expr)
-
-formatIf :: FormatEnv -> NodePath -> Expr -> Expr -> Expr -> Doc ann
-formatIf env path cond t f =
-  case f of
-    NixIf _ nestedCond nestedThen nestedElse ->
-      vsep
-        [ "if" <+> formatTop env (childPath path 0) cond <+> "then",
-          indent 2 (formatTop env (childPath path 1) t),
-          formatElseIf env (childPath path 2) nestedCond nestedThen nestedElse
-        ]
-    _ -> group $ "if" <+> formatTop env (childPath path 0) cond <+> "then" <+> formatTop env (childPath path 1) t <+> "else" <+> formatTop env (childPath path 2) f
-
-formatElseIf :: FormatEnv -> NodePath -> Expr -> Expr -> Expr -> Doc ann
-formatElseIf env path cond t f =
-  case f of
-    NixIf _ nestedCond nestedThen nestedElse ->
-      vsep
-        [ "else if" <+> formatTop env (childPath path 0) cond <+> "then",
-          indent 2 (formatTop env (childPath path 1) t),
-          formatElseIf env (childPath path 2) nestedCond nestedThen nestedElse
-        ]
-    _ ->
-      vsep
-        [ "else if" <+> formatTop env (childPath path 0) cond <+> "then",
-          indent 2 (formatTop env (childPath path 1) t),
-          "else",
-          indent 2 (formatTop env (childPath path 2) f)
-        ]
-
-needsKeywordParens :: Expr -> Bool
-needsKeywordParens = \case
-  NixIf {} -> True
-  NixWith {} -> True
-  NixAssert {} -> True
-  NixLet {} -> True
-  NixLam {} -> True
-  NixSelect _ _ _ (Just _) -> True
-  _ -> False
+-- | How tightly an expression binds when it is printed. A selection with a
+-- default is put in parentheses wherever an operand is expected, for
+-- readability.
+formatPrec :: Expr -> Prec
+formatPrec = \case
+  NixSelect _ _ _ (Just _) -> PrecLowest
+  e -> exprPrec e
 
 parenthesize :: Bool -> Doc ann -> Doc ann
-parenthesize needs doc
-  | needs = parens doc
+parenthesize needed doc
+  | needed = parens doc
   | otherwise = doc
 
-formatCanonicalTrivia :: CanonicalTrivia -> Doc ann
-formatCanonicalTrivia = \case
-  CanonicalLineComment txt -> "#" <> pretty txt
-  CanonicalBlockComment txt -> "/*" <> pretty txt <> "*/"
-  CanonicalBlankLine -> mempty
+-- | A subexpression, in parentheses if its position needs them.
+sub :: Position -> Expr -> Doc ann
+sub pos e = parenthesize (needsParens pos (formatPrec e)) (expr e)
 
-applyTrivia :: [CanonicalTrivia] -> Doc ann -> [CanonicalTrivia] -> Doc ann
-applyTrivia prior body following = prepend prior (append following body)
+-- | The operands of a chain of one operator, and the operator token in
+-- front of each operand but the first.
+operatorChain :: BinaryOp -> Expr -> (Expr, [(Tok, Expr)])
+operatorChain op = go
   where
-    prepend [] doc = doc
-    prepend (CanonicalBlankLine : ts) doc = hardline <> prepend ts doc
-    prepend (trivia : ts) doc = formatCanonicalTrivia trivia <> hardline <> prepend ts doc
+    go = \case
+      NixBinApp (AnnBinApp t) op' l r | op' == op -> case opAssoc op of
+        AssocLeft -> let (f, rest) = continue l in (f, rest <> [(t, r)])
+        AssocRight -> let (f, rest) = continue r in (l, (t, f) : rest)
+        AssocNone -> (l, [(t, r)])
+      e -> (e, [])
+    continue = \case
+      e@(NixBinApp _ op' _ _) | op' == op -> go e
+      e -> (e, [])
 
-    append [] doc = doc
-    append (CanonicalBlankLine : ts) doc = doc <> hardline <> append ts mempty
-    append (trivia : ts) doc = doc <> hardline <> formatCanonicalTrivia trivia <> append ts mempty
+--------------------------------------------------------------------------------
+-- Expressions
 
-splitLeadingBlankLine :: [CanonicalTrivia] -> (Bool, [CanonicalTrivia])
-splitLeadingBlankLine (CanonicalBlankLine : xs) = (True, xs)
-splitLeadingBlankLine xs = (False, xs)
+expr :: Expr -> Doc ann
+expr = \case
+  NixVar (AnnVar t) x -> tk t (pretty x)
+  NixLit a l -> tk (litTok a) (pretty (literalSpelling (litSource a) l))
+  NixPar (AnnPar o c) e -> tk o "(" <> expr e <> tk c ")"
+  NixString (AnnString o c) NixIndented parts
+    | Nothing <- tokSpan o,
+      Just reindented <- reindent parts ->
+        nesting (\i -> tk o "''" <> stringParts InIndented (reindented (i + 2) i) <> tk c "''")
+  NixString (AnnString o c) kind parts ->
+    let (delim, ctx) = stringDelimiter kind
+     in tk o (pretty delim) <> stringParts ctx parts <> tk c (pretty delim)
+  NixPath _ parts -> stringParts InPath parts
+  NixEnvPath (AnnEnvPath t) p -> tk t ("<" <> pretty p <> ">")
+  NixLam (AnnLam colon) pat body
+    | setPatLayout pat == Multiline ->
+        funcPat pat <> tk colon ":" <> newLine body
+    | otherwise -> lambdaChain [(pat, colon)] body
+  NixApp _ f x@(NixVar _ "or") -> sub OrFunction f <+> expr x
+  e@NixApp {} -> application e
+  e@(NixBinApp _ op _ _) ->
+    let (first, rest) = operatorChain op e
+        lastIndex = length rest
+        side i
+          | opAssoc op == AssocRight = if i == lastIndex then RightOf op else LeftOf op
+          | otherwise = if i == 0 then LeftOf op else RightOf op
+        operand i = \case
+          -- nixfmt expands the lists of a chain that it splits.
+          NixList a xs -> listExpr True a xs
+          x -> sub (side i) x
+        firstDoc = operand (0 :: Int) first
+        ops = [tk t (pretty (binaryOpText op)) <+> operand i x | (i, (t, x)) <- zip [1 ..] rest]
+     in case ops of
+          -- After a multi-line left operand, the operator starts a new line.
+          [o] | not (isPipe op) -> group (firstDoc <> line) <> o
+          -- A pipe, or a longer chain of one operator such as @a ++ b ++ c@,
+          -- is on one line if it fits; otherwise each operator starts a line.
+          _ -> group (firstDoc <> foldMap (line <>) ops)
+  NixNotApp (AnnUnary t) e -> tk t "!" <> sub NotOperand e
+  NixNegApp (AnnUnary t) e -> tk t "-" <> (if startsWithPath e then " " else "") <> sub NegOperand e
+  NixList a xs -> listExpr False a xs
+  NixSet a recursive bs -> setExpr False a recursive bs
+  NixLet a bs body -> letExpr False a bs body
+  NixHasAttr (AnnHasAttr q) e p -> sub HasAttrOperand e <+> tk q "?" <+> attrPath p
+  NixSelect (AnnSelect dot orTok) e p def ->
+    parenthesize (needsParens Selected (formatPrec e) || literalBeforeDot e) (expr e)
+      <> tk dot "."
+      <> attrPath p
+      <> foldMap (\d -> " " <> tkMaybe orTok "or" <+> sub Term d) def
+  NixIf a c x y -> ifThenElse a c x y
+  NixWith a scope body
+    | forcesMultiline body -> withHeader a scope <> newLineWith multiline body
+    | absorbable body -> withHeader a scope <+> expr body
+    | otherwise -> group (withHeader a scope <> lineBefore body)
+  NixAssert (AnnAssert a s) cond body ->
+    tk a "assert" <+> expr cond <> tk s ";" <> newLine body
 
-bindingLeadingBlankLine :: FormatEnv -> NodePath -> Binding -> Bool
-bindingLeadingBlankLine env path = \case
-  NixNormalBinding _ _ _ ->
-    case lookupTrivia env (childPath path 0) of
-      (prior, _) -> fst (splitLeadingBlankLine prior)
-  NixInheritBinding _ _ _ ->
-    case lookupTrivia env path of
-      (prior, _) -> fst (splitLeadingBlankLine prior)
-
-forceMultilineHint :: NodePath -> LayoutHints -> LayoutHints
-forceMultilineHint path hints =
-  case lookupLayoutHint path hints of
-    Just hint ->
-      hints <> singletonLayoutHint path (LayoutHint (Just PreferMultiline) (lhPriorTrivia hint) (lhFollowingTrivia hint))
-    Nothing -> hints <> singletonLayoutHint path (LayoutHint (Just PreferMultiline) [] [])
-
-escapeDoubleQuoted :: Text -> Text
-escapeDoubleQuoted = go
+stringParts :: StringContext -> [NixStringPart Ps] -> Doc ann
+stringParts ctx parts = mconcat (zipWith3 part parts (followers parts) lineIndents)
   where
-    go text
-      | T.null text = mempty
-      | "${" `T.isPrefixOf` text = "\\${" <> go (T.drop 2 text)
-      | otherwise =
-          let (char, rest) = (T.head text, T.tail text)
-           in escapeChar char <> go rest
+    -- The indentation of the line each part starts on, if the string has
+    -- broken the line before it.
+    lineIndents = scanl (\i p -> maybe i Just (lastLineIndent p)) Nothing parts
+    lastLineIndent = \case
+      NixStringLiteral _ txt
+        | T.any (== '\n') txt -> Just (T.length (T.takeWhile (== ' ') (T.takeWhileEnd (/= '\n') txt)))
+      _ -> Nothing
+    part p next indentation = case p of
+      NixStringLiteral (AnnStringLiteral t src) txt -> tk t (raw (stringSpelling ctx next src txt))
+      NixStringInterpol (AnnInterpol o c) x -> tk o "${" <> atIndent indentation (expr x) <> tk c "}"
+    -- Lines inside an interpolation are indented relative to the line it is
+    -- on, which may be indented more than the code around the string.
+    atIndent = \case
+      Just n -> \d -> nesting (\i -> nest (n - i) d)
+      Nothing -> id
 
-    escapeChar char = case lookupEscape char of
-      Just code -> "\\" <> T.singleton code
-      Nothing -> T.singleton char
+-- | Lambdas whose arguments fit on one line, such as @a: b: body@: the
+-- arguments on one line, and the body after them or on the next line.
+lambdaChain :: [(FuncPat, Tok)] -> Expr -> Doc ann
+lambdaChain args = \case
+  NixLam (AnnLam colon) pat body
+    | setPatLayout pat == Inline,
+      not (hasComments [pat ^. leadingTrivia]) ->
+        lambdaChain ((pat, colon) : args) body
+  body
+    | absorbable body -> params <+> expr body
+    | otherwise -> group (params <> lineBefore body)
+  where
+    params = hsep [funcPat p <> tk c ":" | (p, c) <- reverse args]
 
-    lookupEscape char = lookup char escapes
+-- | Whether an expression stays next to an opening parenthesis or an @=@
+-- when it spans several lines: it is absorbable, or ends with something
+-- absorbable that starts on its first line.
+hugs :: Expr -> Bool
+hugs e =
+  absorbable e || case e of
+    NixApp _ _ x -> absorbable x
+    NixLam _ pat body -> setPatLayout pat == Inline && hugs body
+    NixWith _ _ body -> hugs body
+    NixBinApp _ _ _ r -> absorbable r
+    _ -> False
 
-    escapes =
-      [ (decoded, encoded)
-      | (encoded, decoded) <- escapedChars,
-        decoded `notElem` ['{', '.']
-      ]
+-- | Whether the value of a binding goes on the line after the @=@ when it
+-- does not fit on the line of the @=@.
+movesDown :: Expr -> Bool
+movesDown = \case
+  e@NixLam {} -> not (hugs e)
+  NixBinApp _ op _ _ -> isPipe op
+  NixIf {} -> True
+  NixAssert {} -> True
+  _ -> False
+
+isPipe :: BinaryOp -> Bool
+isPipe op = op == OpPipeInto || op == OpPipeFrom
+
+-- | The lines of an indented string that was not parsed, indented anew: the
+-- given indentation for the content, and another for the closing quotes.
+--
+-- Nix removes the indentation that the lines of an indented string share, so
+-- this does not change the value of the string. The content starts on the
+-- line after the opening quotes: a string that starts with a line break
+-- loses its blank first line, which Nix ignores, and a string of several
+-- lines that starts with text gets a line break in front, which Nix ignores
+-- too (it counts the indentation of the first line like that of any other).
+reindent :: [NixStringPart Ps] -> Maybe (Int -> Int -> [NixStringPart Ps])
+reindent parts = case splitLines parts of
+  firstLine : ls | isBlank firstLine -> anew ls
+  ls@(firstLine : _ : _) | any hasText firstLine -> anew ls
+  _ -> Nothing
+  where
+    anew ls = case [leadingSpaces l | l <- ls, not (isBlank l)] of
+      [] -> Nothing
+      indents ->
+        let shared = minimum indents
+            lastIndex = length ls - 1
+            indented contentIndent closeIndent (n, l)
+              | isBlank l && n == lastIndex = [Left (spaces closeIndent)]
+              | isBlank l && leadingSpaces l <= shared = []
+              | otherwise = Left (spaces contentIndent) : dropSpaces shared l
+         in Just $ \contentIndent closeIndent ->
+              joinLines ([] : fmap (indented contentIndent closeIndent) (zip [0 ..] ls))
+    hasText = either (T.any (`notElem` [' ', '\t'])) (const True)
+    spaces n = T.replicate n " "
+    isBlank = all (either (T.all (== ' ')) (const False))
+    leadingSpaces = \case
+      Left t : _ -> T.length (T.takeWhile (== ' ') t)
+      _ -> 0
+    dropSpaces n = \case
+      Left t : rest -> Left (T.drop n t) : rest
+      l -> l
+
+-- | The lines of a string: its literal text, split at line breaks, and its
+-- interpolations.
+splitLines :: [NixStringPart Ps] -> [[Either Text (NixStringPart Ps)]]
+splitLines = foldr add [[]]
+  where
+    add p ls = case p of
+      NixStringLiteral _ t -> mergeFirst (pure . Left <$> T.splitOn "\n" t) ls
+      _ -> case ls of
+        l : rest -> (Right p : l) : rest
+        [] -> [[Right p]]
+    -- The last segment continues the first line of what follows.
+    mergeFirst segments ls = case (reverse segments, ls) of
+      (lastSeg : before, l : rest) -> reverse before <> ((lastSeg <> l) : rest)
+      _ -> segments <> ls
+
+-- | The inverse of 'splitLines'.
+joinLines :: [[Either Text (NixStringPart Ps)]] -> [NixStringPart Ps]
+joinLines = merge . concat . intersperse [Left "\n"]
+  where
+    merge = \case
+      Left a : Left b : rest -> merge (Left (a <> b) : rest)
+      Left a : rest
+        | T.null a -> merge rest
+        | otherwise -> NixStringLiteral freshAnn a : merge rest
+      Right p : rest -> p : merge rest
+      [] -> []
+
+-- | Whether an operand of @-@ starts with a path, which would take in the
+-- @-@: @-./a@ is a path.
+startsWithPath :: Expr -> Bool
+startsWithPath = \case
+  NixPath {} -> True
+  NixApp _ f _ -> startsWithPath f
+  _ -> False
+
+-- | Whether nixfmt puts an expression in parentheses before a @.@: numbers,
+-- paths and URIs, even where the dot would not be read as part of them.
+literalBeforeDot :: Expr -> Bool
+literalBeforeDot = \case
+  NixPath {} -> True
+  NixLit _ (NixInteger _) -> True
+  NixLit _ (NixFloat _) -> True
+  NixLit _ (NixUri _) -> True
+  _ -> False
+
+withHeader :: AnnWith -> Expr -> Doc ann
+withHeader (AnnWith w s) scope = tk w "with" <+> expr scope <> tk s ";"
+
+application :: Expr -> Doc ann
+application e
+  | any forcesMultiline args = foldl (<+>) (sub Function f) (argument <$> args)
+  | otherwise = group (sub Function f <+> hsep (argument <$> args))
+  where
+    (f, args) = spine e []
+    spine g'@(NixApp _ g x) acc | not (isOrApp g') = spine g (x : acc)
+    spine g acc = (g, acc)
+    argument x
+      | forcesMultiline x =
+          if needsParens Term (formatPrec x)
+            then vsep ["(", indent 2 (multiline x), ")"]
+            else multiline x
+      | otherwise = sub Term x
+
+-- | @if@, on one line if it fits. An @else if@ chain has every branch on
+-- lines of its own.
+ifThenElse :: AnnIf -> Expr -> Expr -> Expr -> Doc ann
+ifThenElse a@(AnnIf i t e) c x y = case y of
+  NixIf {} -> chain (tk i "if") a c x y
+  _ -> group (tk i "if" <+> expr c <+> tk t "then" <+> expr x <+> tk e "else" <+> expr y)
+  where
+    chain ifDoc (AnnIf _ t' e') c' x' y' =
+      ifDoc <+> expr c' <+> tk t' "then" <> nest 2 (hardline <> expr x') <> hardline <> case y' of
+        NixIf a'@(AnnIf i' _ _) c'' x'' y'' -> chain (tk e' "else" <+> tk i' "if") a' c'' x'' y''
+        _ -> tk e' "else" <> nest 2 (hardline <> expr y')
+
+-- | Whether an expression is laid out on several lines when it is an
+-- argument, the value of a binding or the body of @with@: a non-empty set or
+-- @let@, unless it was on one line in the source.
+forcesMultiline :: Expr -> Bool
+forcesMultiline = \case
+  NixSet a _ bs -> not (null bs) && sourceLayout (setOpen a) (tokSpan (setClose a)) /= Just Inline
+  NixLet a bs body -> not (null bs) && sourceLayout (inTok a) (sourceSpan body) /= Just Inline
+  _ -> False
+
+-- | Whether an expression can follow a token on the same line even when it
+-- spans several lines, as the body of @x: { ... }@ does.
+absorbable :: Expr -> Bool
+absorbable = \case
+  NixSet {} -> True
+  NixList {} -> True
+  NixString _ NixIndented _ -> True
+  NixPar {} -> True
+  _ -> False
+
+-- | Start a new line for an expression, keeping the comments and blank lines
+-- in front of it.
+newLine :: Expr -> Doc ann
+newLine = newLineWith expr
+
+newLineWith :: (Expr -> Doc ann) -> Expr -> Doc ann
+newLineWith fmt e = rows (ls <> [Row (fmt (e & leadingTrivia .~ []))])
+  where
+    (_, ls) = splitTrivia False (e ^. leadingTrivia)
+
+-- | A space before an expression, or a new line if the enclosing group does
+-- not fit on one line. Comments in front of the expression force a new line;
+-- a blank line in front of it is kept when there is a new line.
+lineBefore :: Expr -> Doc ann
+lineBefore e
+  | hasComments [e ^. leadingTrivia] = newLine e
+  | any isBlankRow ls = flatAlt (rawNewline <> hardline) " " <> expr e'
+  | otherwise = line <> expr e'
+  where
+    (_, ls) = splitTrivia False (e ^. leadingTrivia)
+    e' = e & leadingTrivia .~ []
+
+-- | One of two layouts: on one line if that fits, on several otherwise.
+oneLineOr :: Doc ann -> Doc ann -> Doc ann
+oneLineOr multi single = group (flatAlt multi single)
+
+-- | Lay out a set or a @let@ on several lines.
+multiline :: Expr -> Doc ann
+multiline = \case
+  NixSet a recursive bs -> setExpr True a recursive bs
+  NixLet a bs body -> letExpr True a bs body
+  e -> expr e
+
+--------------------------------------------------------------------------------
+-- Containers
+
+data Layout = Inline | Multiline
+  deriving (Eq)
+
+-- | Whether two tokens were on the same line in the source.
+sourceLayout :: Tok -> Maybe SrcSpan -> Maybe Layout
+sourceLayout open close = case (tokSpan open, close) of
+  (Just a, Just b)
+    | locLine (spanStart a) == locLine (spanStart b) -> Just Inline
+    | otherwise -> Just Multiline
+  _ -> Nothing
+
+listExpr :: Bool -> AnnList -> [Expr] -> Doc ann
+listExpr isOperand (AnnList o c) xs = case xs of
+  [] | noComments -> tk o "[" <+> tk c "]"
+  _ | layout == Inline && noComments -> oneLineOr multi (tk o "[" <+> hsep (element <$> xs) <+> tk c "]")
+  _ -> multi
+  where
+    multi = block (tk o "[") (containerRows items (tokTrivia c)) "]"
+    items = item element <$> xs
+    layout = fromMaybe fresh (sourceLayout o (tokSpan c))
+    -- Code that was not parsed is laid out as nixfmt lays out code written
+    -- on one line: a list of one element stays on one line if it fits,
+    -- unless it is an operand.
+    fresh = case xs of
+      [_] | not isOperand -> Inline
+      _ -> Multiline
+    noComments = not (hasComments (fmap fst items <> [tokTrivia c]))
+    element = sub Term
+
+setExpr :: Bool -> AnnSet -> NixSetIsRecursive -> [Binding] -> Doc ann
+setExpr forced (AnnSet r o c) recursive bs = case bs of
+  [] | noComments -> prefix <> tk o "{" <+> tk c "}"
+  _ | layout == Inline && noComments -> oneLineOr multi (prefix <> tk o "{" <+> hsep (binding <$> bs) <+> tk c "}")
+  _ -> multi
+  where
+    multi = block (prefix <> tk o "{") (containerRows items (tokTrivia c)) "}"
+    items = item binding <$> bs
+    prefix = case recursive of
+      NixSetRecursive -> tkMaybe r "rec" <> " "
+      NixSetNonRecursive -> mempty
+    layout
+      | forced = Multiline
+      | otherwise = fromMaybe Multiline (sourceLayout o (tokSpan c))
+    noComments = not (hasComments (fmap fst items <> [tokTrivia c]))
+
+letExpr :: Bool -> AnnLet -> [Binding] -> Expr -> Doc ann
+letExpr forced (AnnLet l i) bs body
+  | layout == Inline && noComments = oneLineOr multi (tk l "let" <+> hsep (binding <$> bs) <+> tk i "in" <+> expr body)
+  | otherwise = multi
+  where
+    multi = block (tk l "let") (containerRows items (tokTrivia i)) "in" <> newLine body
+    items = item binding <$> bs
+    layout
+      | null bs = Multiline
+      | forced = Multiline
+      | otherwise = fromMaybe Multiline (sourceLayout i (sourceSpan body))
+    noComments = not (hasComments (fmap fst items <> [tokTrivia i]))
+
+--------------------------------------------------------------------------------
+-- Bindings
+
+binding :: Binding -> Doc ann
+binding = \case
+  NixNormalBinding (AnnBinding eq semi) p e
+    | NixLet {} <- e,
+      forcesMultiline e ->
+        attrPath p <+> tk eq "=" <> nest 2 (newLineWith multiline e) <> tk semi ";"
+    -- As a value, @with lib; { ... }@ stays on the line of the @=@.
+    | NixWith a scope body <- e,
+      absorbable body ->
+        attrPath p <+> tk eq "=" <+> withHeader a scope <+> expr body <> tk semi ";"
+    | movesDown e -> attrPath p <+> tk eq "=" <> group (nest 2 (lineBefore e)) <> tk semi ";"
+    | otherwise -> attrPath p <+> tk eq "=" <+> expr e <> tk semi ";"
+  NixInheritBinding (AnnInherit kw parenToks semi) scope keys
+    | layout == Multiline -> multi
+    | otherwise -> oneLineOr multi (inherit <> names <> tk semi ";")
+    where
+      layout = case sourceLayout kw (tokSpan semi) of
+        Just l -> l
+        Nothing
+          | length keys >= 4 -> Multiline
+          | otherwise -> Inline
+      multi = inherit <> nest 2 (rows (Row . attrKey <$> keys) <> hardline <> tk semi ";")
+      inherit = tk kw "inherit" <> foldMap scopeDoc scope
+      scopeDoc s = case parenToks of
+        Just (o, c) -> " " <> tk o "(" <> expr s <> tk c ")"
+        Nothing -> " (" <> expr s <> ")"
+      names = case keys of
+        [] -> mempty
+        _ -> " " <> hsep (attrKey <$> keys)
+
+attrPath :: NixAttrPath Ps -> Doc ann
+attrPath (NixAttrPath (AnnAttrPath dots) (k :| ks)) =
+  attrKey k <> mconcat (zipWith (\d key -> tk d "." <> attrKey key) (dots <> repeat (freshTok [])) ks)
+
+attrKey :: NixAttrKey Ps -> Doc ann
+attrKey = \case
+  NixStaticAttrKey (AnnStaticKey t) name -> tk t (pretty (attrNameSpelling name))
+  NixDynamicStringAttrKey (AnnString o c) parts -> tk o "\"" <> stringParts InDoubleQuoted parts <> tk c "\""
+  NixDynamicInterpolAttrKey (AnnInterpol o c) e -> tk o "${" <> expr e <> tk c "}"
+
+--------------------------------------------------------------------------------
+-- Function arguments
+
+setPatLayout :: FuncPat -> Layout
+setPatLayout = \case
+  NixSetPat (AnnSetPat o c ell) _ _ formals
+    | hasComments (maybe [] tokTrivia ell : tokTrivia c : fmap (^. leadingTrivia) formals <> fmap commaTrivia formals) -> Multiline
+    | null formals -> Inline
+    | otherwise -> fromMaybe Multiline (sourceLayout o (tokSpan c))
+  NixVarPat {} -> Inline
+
+funcPat :: FuncPat -> Doc ann
+funcPat = \case
+  NixVarPat (AnnVarPat t) x -> tk t (pretty x)
+  pat@(NixSetPat (AnnSetPat o c ell) ellipses asPat formals) -> case asPat of
+    Just a@(NixSetPatAs _ NixSetPatAsLeading _) -> setPatAs a <> params
+    Just a@(NixSetPatAs _ NixSetPatAsTrailing _) -> params <> setPatAs a
+    Nothing -> params
+    where
+      hasEllipsis = ellipses == NixSetPatEllipsis
+      params = case setPatLayout pat of
+        Inline -> case formals of
+          [] | hasEllipsis -> tk o "{" <+> tkMaybe ell "..." <+> tk c "}"
+          [] -> tk o "{" <+> tk c "}"
+          _ -> tk o "{" <+> hsep (punctuate "," ((formal <$> formals) <> [tkMaybe ell "..." | hasEllipsis])) <+> tk c "}"
+        Multiline ->
+          let -- The trivia in front of a comma goes with what follows the
+              -- comma, so that a comment after a formal stays after it,
+              -- whether the comma came before or after the comment.
+              carried = [] : fmap commaTrivia formals
+              items = zipWith (\t (l, d) -> (t <> l, d <> ",")) carried (item formal <$> formals)
+              leftover = last carried
+              ellipsis = [(leftover <> maybe [] tokTrivia ell, "...") | hasEllipsis]
+              closing = (if hasEllipsis then id else (leftover <>)) (tokTrivia c)
+           in block (tk o "{") (containerRows (items <> ellipsis) closing) "}"
+
+-- | The trivia in front of the comma after a formal.
+commaTrivia :: Formal -> Trivia
+commaTrivia (NixFormal a _ _) = maybe [] tokTrivia (formalComma a)
+
+formal :: Formal -> Doc ann
+formal (NixFormal (AnnFormal name q _) x def) =
+  tk name (pretty x) <> foldMap (\d -> " " <> tkMaybe q "?" <+> expr d) def
+
+setPatAs :: NixSetPatAs Ps -> Doc ann
+setPatAs (NixSetPatAs (AnnSetPatAs name at) loc x) = case loc of
+  NixSetPatAsLeading -> tk name (pretty x) <> tk at "@"
+  NixSetPatAsTrailing -> tk at "@" <> tk name (pretty x)
+
+--------------------------------------------------------------------------------
+-- Comments and blank lines
+
+-- | A line on its own: a blank line, a comment, or an item of a multi-line
+-- container.
+data Row ann = BlankRow | Row (Doc ann)
+
+isBlankRow :: Row ann -> Bool
+isBlankRow = \case
+  BlankRow -> True
+  Row _ -> False
+
+-- | Split the trivia in front of a token into the comments on the line of
+-- the previous token (if there is one), and the lines that follow: blank
+-- lines and comments.
+splitTrivia :: Bool -> Trivia -> (Trivia, [Row ann])
+splitTrivia afterToken trivia
+  | afterToken = let (same, rest) = break (== Newline) trivia in (filter isComment same, go 0 rest)
+  | otherwise = ([], go 0 trivia)
+  where
+    -- Count the line breaks since the last comment: two make a blank line.
+    go :: Int -> Trivia -> [Row ann]
+    go n = \case
+      [] -> [BlankRow | n >= 2]
+      Newline : rest -> go (n + 1) rest
+      c : rest
+        | isComment c -> [BlankRow | n >= 2] <> (Row (comment c) : go 0 rest)
+        | otherwise -> go n rest
+
+-- | An item of a container: the trivia in front of it, and the item printed
+-- without that trivia.
+item :: (ExactPrint a) => (a -> Doc ann) -> a -> (Trivia, Doc ann)
+item fmt x = (x ^. leadingTrivia, fmt (x & leadingTrivia .~ []))
+
+-- | The body of a container, given its items and the trivia in front of its
+-- closing token: the comments on the line of the opening token, and the
+-- rows, which are the items with the comments and blank lines around them,
+-- then the comments before the closing token.
+--
+-- Comments on the same line as the end of an item stay there; other
+-- comments go on lines of their own.
+containerRows :: [(Trivia, Doc ann)] -> Trivia -> (Trivia, [Row ann])
+containerRows items final = (openingLine, concat (zipWith3 row befores (snd <$> items) afters) <> closing)
+  where
+    splits@((openingLine, firstLines) :| rest) = splitTrivia True <$> NE.prependList (fmap fst items) (final :| [])
+    befores = firstLines : fmap snd rest
+    afters = fmap fst rest
+    closing = snd (NE.last splits)
+    row before doc after = before <> [Row (doc <> trailingComments after)]
+
+hasComments :: [Trivia] -> Bool
+hasComments = any (any isComment)
+
+-- | A multi-line container: the opening line, its rows indented, and the
+-- closing line. Comments on the line of the opening token stay there.
+block :: Doc ann -> (Trivia, [Row ann]) -> Doc ann -> Doc ann
+block open (openingLine, body) close = open <> trailingComments openingLine <> nest 2 (rows body) <> hardline <> close
+
+-- | Rows, each on a new line. A blank line before a row is kept, but blank
+-- lines at the end are dropped.
+rows :: [Row ann] -> Doc ann
+rows = go False
+  where
+    go _ [] = mempty
+    go _ (BlankRow : rest) = go True rest
+    go blank (Row d : rest) = (if blank then rawNewline else mempty) <> hardline <> d <> go False rest
+
+-- | The given comments, each after a space.
+trailingComments :: Trivia -> Doc ann
+trailingComments = foldMap (\c -> " " <> comment c)
+
+-- | A comment; other trivia prints as nothing.
+comment :: TriviaItem -> Doc ann
+comment = \case
+  LineComment c -> "#" <> pretty c
+  BlockComment c -> "/*" <> raw c <> "*/"
+  _ -> mempty
+
+-- | A token, after the comments in front of it.
+tk :: Tok -> Doc ann -> Doc ann
+tk t doc = foldr before doc (filter isComment (tokTrivia t))
+  where
+    before c rest = case c of
+      LineComment _ -> comment c <> hardline <> rest
+      _ -> comment c <+> rest
+
+tkMaybe :: Maybe Tok -> Doc ann -> Doc ann
+tkMaybe = maybe id tk
+
+-- | Text that may contain line breaks, which are kept as they are: neither
+-- indented nor turned into spaces.
+raw :: Text -> Doc ann
+raw = mconcat . intersperse rawNewline . fmap pretty . T.splitOn "\n"
+
+rawNewline :: Doc ann
+rawNewline = nesting (\i -> nest (negate i) hardline)
