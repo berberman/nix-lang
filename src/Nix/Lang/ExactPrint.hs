@@ -141,7 +141,7 @@ where
 
 import Control.Applicative ((<|>))
 import Control.Monad (unless, when)
-import Control.Monad.State.Strict
+import Control.Monad.State.Strict (MonadState (get, put), MonadTrans (lift), State, StateT, evalStateT, execState, gets, modify')
 import Data.Char (isDigit)
 import Data.Foldable (asum)
 import Data.List.NonEmpty (NonEmpty (..))
